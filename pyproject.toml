@@ -13,6 +13,7 @@ dependencies = [
     "faster-whisper",
     "numpy",
     "openai",
+    "piper-tts",
     "playwright",
     "PySide6",
     "pyttsx3",
@@ -30,7 +31,8 @@ dev = [
 
 [project.scripts]
 dais = "agent:main"
+dais-cli = "agent:run_cli"
 dais-gui = "gui:main"
 
 [tool.setuptools]
-py-modules = ["agent", "dais_config", "gui", "web_server"]
+py-modules = ["agent", "dais_config", "dais_logging", "gui", "web_server"]

@@ -1,8 +1,12 @@
 import json
+import os
 import queue
+import tempfile
 import unittest
 import urllib.error
 import urllib.request
+from pathlib import Path
+from unittest.mock import patch
 
 from web_server import DaisWebServer
 
@@ -79,6 +83,55 @@ class TestDaisWebServer(unittest.TestCase):
                 f"{base_url}/api/status?token=secret-123", timeout=2
             ) as resp:
                 self.assertEqual(resp.status, 200)
+        finally:
+            server.stop()
+
+    def test_get_and_post_config_updates_file_and_callback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "config.json"
+            saved_callbacks: list[dict] = []
+            q: queue.Queue[str] = queue.Queue()
+            server = DaisWebServer(
+                command_queue=q,
+                host="127.0.0.1",
+                port=0,
+                on_config_saved=saved_callbacks.append,
+            )
+            with patch.dict(os.environ, {"DAIS_CONFIG": str(cfg_path)}):
+                base_url = server.start()
+                try:
+                    with urllib.request.urlopen(f"{base_url}/api/config", timeout=2) as resp:
+                        cfg = json.loads(resp.read().decode("utf-8"))
+                    self.assertIn("llm", cfg)
+
+                    req = urllib.request.Request(
+                        f"{base_url}/api/config",
+                        data=json.dumps({"llm": {"model": "phi4-mini"}}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=2) as resp:
+                        res_data = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(res_data["ok"])
+                    self.assertEqual(res_data["config"]["llm"]["model"], "phi4-mini")
+                    self.assertEqual(len(saved_callbacks), 1)
+                    self.assertTrue(cfg_path.exists())
+                finally:
+                    server.stop()
+
+    def test_get_voices_endpoint(self) -> None:
+        q: queue.Queue[str] = queue.Queue()
+        server = DaisWebServer(
+            command_queue=q,
+            host="127.0.0.1",
+            port=0,
+            voices_provider=lambda: [("v1", "Voice One")],
+        )
+        base_url = server.start()
+        try:
+            with urllib.request.urlopen(f"{base_url}/api/voices", timeout=2) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(data["voices"], [{"id": "v1", "name": "Voice One"}])
         finally:
             server.stop()
 

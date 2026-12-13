@@ -9,6 +9,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import webbrowser
 from collections import deque
 from collections.abc import Callable
 from html.parser import HTMLParser
@@ -16,8 +17,12 @@ from typing import Any
 
 import numpy as np
 import pyttsx3
-import sounddevice as sd
 import torch
+
+try:
+    import sounddevice as sd
+except OSError:
+    sd = None  # PortAudio system library missing; voice input disabled until installed
 from faster_whisper import WhisperModel
 from openai import OpenAI
 from openai.types.chat import ChatCompletionToolParam
@@ -25,6 +30,7 @@ from playwright.sync_api import BrowserContext, Page, Playwright, sync_playwrigh
 from silero_vad import load_silero_vad
 
 import dais_config
+import dais_logging
 import web_server
 
 IS_WINDOWS = sys.platform == "win32"
@@ -58,12 +64,15 @@ def _default_user_data_dir() -> str:
     if IS_WINDOWS:
         return os.path.join(
             os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
-            "EdgeAgentData",
+            "Microsoft",
+            "Edge",
+            "User Data",
         )
-    return os.path.expanduser("~/.config/microsoft-edge-agent")
+    return os.path.expanduser("~/.config/microsoft-edge")
 
 
 _config = dais_config.load_config()
+logger = dais_logging.setup_logging(_config["logging"]["level"])
 
 # --- EDGE CONFIGURATION ---
 EDGE_EXE = _config["browser"]["executable"] or _default_edge_exe()
@@ -85,6 +94,7 @@ _vad_model: Any = None
 _stt_model: WhisperModel | None = None
 _pw: Playwright | None = None
 _tts_engine: Any = None
+_piper_voice: Any = None
 _tts_lock = threading.Lock()
 
 # Catch "Hey Sack" and common phonetic STT variants ("hey sac", "hey zach", "hey sag")
@@ -103,7 +113,7 @@ def _get_stt_model() -> WhisperModel:
     global _stt_model
     if _stt_model is None:
         whisper_cfg = _config["whisper"]
-        print(f"Loading Whisper STT model ({whisper_cfg['model']})...")
+        logger.info("Loading Whisper STT model (%s)...", whisper_cfg["model"])
         _stt_model = WhisperModel(
             whisper_cfg["model"],
             device=whisper_cfg["device"],
@@ -133,15 +143,101 @@ def _get_tts_engine() -> Any:
     return _tts_engine
 
 
-def speak(text: str) -> None:
-    """Speaks text aloud using local TTS when enabled in config."""
-    if not _config["tts"]["enabled"]:
-        return
+def clean_text_for_tts(text: str) -> str:
+    """Strips Markdown syntax, URLs, and extra symbols so TTS reads naturally."""
     cleaned = text.strip()
     if not cleaned:
+        return ""
+    # Replace markdown images/links with their readable label
+    cleaned = re.sub(r"!\[([^\]]*)\]\([^)]+\)", r"\1", cleaned)
+    cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned)
+    # Remove fenced code block markers and inline backticks
+    cleaned = re.sub(r"```[a-zA-Z0-9_-]*\n?", "", cleaned)
+    cleaned = cleaned.replace("`", "")
+    # Strip markdown headings, blockquotes, horizontal rules, and list bullets
+    cleaned = re.sub(r"(?m)^\s{0,3}#{1,6}\s+", "", cleaned)
+    cleaned = re.sub(r"(?m)^\s*>\s*", "", cleaned)
+    cleaned = re.sub(r"(?m)^\s*[-*_]{3,}\s*$", "", cleaned)
+    cleaned = re.sub(r"(?m)^\s*[-*+]\s+", "", cleaned)
+    # Strip bold / italic / strikethrough markers
+    cleaned = re.sub(r"(\*\*|__|\*|_|~~)", "", cleaned)
+    # Replace bare URLs with just their domain name
+    cleaned = re.sub(
+        r"https?://[^\s)]+",
+        lambda m: urllib.parse.urlparse(m.group(0)).netloc or "link",
+        cleaned,
+    )
+    # Collapse excess whitespace/newlines into natural pauses
+    cleaned = re.sub(r"\s*\n+\s*", ". ", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    return cleaned.strip()
+
+
+def _get_piper_voice() -> Any:
+    global _piper_voice
+    if _piper_voice is None:
+        model_path = os.path.expanduser(str(_config["tts"].get("piper_model", "")).strip())
+        if not model_path or not os.path.exists(model_path):
+            return None
+        from piper.voice import PiperVoice  # type: ignore[import-not-found]  # noqa: PLC0415
+
+        _piper_voice = PiperVoice.load(model_path)
+    return _piper_voice
+
+
+def _speak_with_piper(text: str) -> bool:
+    """Synthesizes and plays speech via Piper ONNX; returns True on success."""
+    if sd is None:
+        return False
+    voice = _get_piper_voice()
+    if voice is None:
+        return False
+
+    sample_rate = int(getattr(getattr(voice, "config", None), "sample_rate", 22050))
+    volume = max(0.0, min(1.0, float(_config["tts"].get("volume", 1.0))))
+    chunks: list[np.ndarray] = []
+
+    if hasattr(voice, "synthesize_stream_raw"):
+        for raw_bytes in voice.synthesize_stream_raw(text):
+            arr = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+            chunks.append(arr)
+    else:
+        for chunk in voice.synthesize(text):
+            if hasattr(chunk, "audio_float_array"):
+                chunks.append(np.asarray(chunk.audio_float_array, dtype=np.float32))
+            elif hasattr(chunk, "audio_int16_array"):
+                chunks.append(
+                    np.asarray(chunk.audio_int16_array, dtype=np.int16).astype(np.float32) / 32768.0
+                )
+
+    if not chunks:
+        return False
+    audio = np.concatenate(chunks) * volume
+    sd.play(audio, samplerate=sample_rate)
+    sd.wait()
+    return True
+
+
+def speak(text: str) -> None:
+    """Speaks cleaned text aloud using Piper (when configured) or pyttsx3 fallback."""
+    if not _config["tts"]["enabled"]:
         return
+    cleaned = clean_text_for_tts(text)
+    if not cleaned:
+        return
+
+    engine_pref = str(_config["tts"].get("engine", "auto")).strip().lower()
     try:
         with _tts_lock:
+            if engine_pref in ("auto", "piper"):
+                try:
+                    if _speak_with_piper(cleaned):
+                        return
+                except Exception as exc:
+                    logger.debug("Piper TTS unavailable (%s); falling back to pyttsx3.", exc)
+                if engine_pref == "piper":
+                    return
+
             engine = _get_tts_engine()
             engine.say(cleaned)
             engine.runAndWait()
@@ -150,18 +246,39 @@ def speak(text: str) -> None:
         pass
 
 
+def list_tts_voices() -> list[tuple[str, str]]:
+    """Returns available (voice_id, display_name) pairs from the local TTS engine."""
+    try:
+        engine = pyttsx3.init()
+        voices = engine.getProperty("voices") or []
+        return [(str(v.id), str(getattr(v, "name", v.id))) for v in voices]
+    except Exception:
+        return []
+
+
+def set_tts_enabled(enabled: bool) -> str:
+    """Dynamically enables or disables TTS talk-back and persists the setting."""
+    _config["tts"]["enabled"] = bool(enabled)
+    dais_config.save_config(_config)
+    state = "enabled" if _config["tts"]["enabled"] else "disabled"
+    logger.info("TTS talk-back %s.", state)
+    return f"TTS talk-back {state}."
+
+
 def get_speech_prob(mono_chunk: np.ndarray, sample_rate: int = 16000) -> float:
     return float(_get_vad_model()(torch.from_numpy(mono_chunk), sample_rate).item())
 
 def play_chime() -> None:
     """Plays a soft, non-blocking 880 Hz confirmation tone."""
+    if sd is None:
+        return
     t = np.linspace(0, 0.12, int(16000 * 0.12), endpoint=False)
     tone = (0.15 * np.sin(2 * np.pi * 880 * t)).astype(np.float32)
     sd.play(tone, samplerate=16000)
 
 
 def record_utterance(
-    stream: sd.InputStream,
+    stream: Any,
     silence_timeout: float | None = None,
     max_seconds: float | None = None,
     wait_for_speech_timeout: float | None = None,
@@ -189,7 +306,7 @@ def record_utterance(
     start_time = time.monotonic()
     last_speech_time = start_time
 
-    while True:
+    while not stop_event.is_set():
         audio_chunk, _ = stream.read(chunk_size)
         mono = audio_chunk.flatten()  # float32 mono array of shape (512,)
         speech_prob = get_speech_prob(mono, sample_rate)
@@ -213,6 +330,8 @@ def record_utterance(
             if (now - start_time) >= max_seconds:
                 break
 
+    if stop_event.is_set() or not recorded:
+        return None
     return np.concatenate(recorded)
 
 
@@ -232,6 +351,10 @@ def listen_for_command() -> str:
       1. One-shot: 'Hey Sack, play In the End by Linkin Park'
       2. Two-step: 'Hey Sack' -> chime -> 'Play In the End by Linkin Park'
     """
+    if sd is None:
+        raise RuntimeError(
+            "PortAudio library not found. Install it (e.g. 'sudo apt install libportaudio2') for voice input."
+        )
     with sd.InputStream(samplerate=16000, channels=1, dtype="float32", blocksize=512) as stream:
         print("\n💤 Standby — say 'Hey Sack' + your command...")
         while True:
@@ -281,8 +404,8 @@ def get_edge_context() -> BrowserContext:
                 f"Microsoft Edge executable not found at '{EDGE_EXE}'. "
                 "Install Microsoft Edge or ensure it is on PATH."
             )
-        print("Edge not running on debug port. Launching Edge...")
-        subprocess.Popen(
+        logger.info("Edge not running on debug port. Launching Edge...")
+        proc = subprocess.Popen(
             [
                 EDGE_EXE,
                 f"--remote-debugging-port={DEBUG_PORT}",
@@ -297,6 +420,11 @@ def get_edge_context() -> BrowserContext:
         for _ in range(30):
             if is_cdp_ready():
                 break
+            if proc.poll() is not None and not is_cdp_ready():
+                raise RuntimeError(
+                    f"Edge exited without opening debug port {DEBUG_PORT} "
+                    "(an existing Edge instance may already be running without CDP)."
+                )
             time.sleep(0.5)
         else:
             raise RuntimeError(f"Edge failed to open debug port {DEBUG_PORT} in time.")
@@ -344,10 +472,15 @@ def open_website(url: str) -> str:
     if not url.startswith("http"):
         url = "https://" + url
     domain = urllib.parse.urlparse(url).netloc.removeprefix("www.")
-    page = get_or_open_tab(domain)
-    if page.url.rstrip("/") != url.rstrip("/"):
-        page.goto(url)
-    return f"Opened {url}."
+    try:
+        page = get_or_open_tab(domain)
+        if page.url.rstrip("/") != url.rstrip("/"):
+            page.goto(url)
+        return f"Opened {url}."
+    except RuntimeError as exc:
+        logger.warning("CDP unavailable (%s); falling back to system default browser.", exc)
+        webbrowser.open(url)
+        return f"Opened {url} in default browser."
 
 
 def open_desktop_app(app_name: str) -> str:
@@ -573,12 +706,15 @@ AVAILABLE_TOOLS = {
     "media_control": media_control,
     "web_search": web_search,
     "fetch_webpage": fetch_webpage,
+    "set_tts_enabled": set_tts_enabled,
 }
 
 # --- VOICE RECORDING & TRANSCRIPTION ---
 
 
 def listen_from_mic(duration: int = 5, fs: int = 16000) -> str:
+    if sd is None:
+        return "PortAudio library not found. Install libportaudio2 for microphone input."
     print(f"🎤 Listening for {duration} seconds... Speak now!")
     recording = sd.rec(int(duration * fs), samplerate=fs, channels=1, dtype="float32")
     sd.wait()
@@ -702,6 +838,20 @@ TOOLS_SCHEMA: list[ChatCompletionToolParam] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_tts_enabled",
+            "description": "Enables or disables spoken TTS talk-back responses.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "enabled": {"type": "boolean", "description": "True to enable TTS, False to disable"},
+                },
+                "required": ["enabled"],
+            },
+        },
+    },
 ]
 
 
@@ -737,9 +887,12 @@ def process_instruction(
 
     healthy, reason = check_llm_health()
     if not healthy:
+        logger.warning("LLM server unreachable (%s): %s", llm_cfg["base_url"], reason)
         emit(f"⚠️ LLM server is unreachable ({llm_cfg['base_url']}): {reason}")
         speak("LLM server is unreachable.")
         return
+
+    logger.info("Processing instruction: %s", user_input)
 
     max_steps = max(1, int(llm_cfg.get("max_tool_steps", 5)))
     messages: list[dict[str, Any]] = [
@@ -815,6 +968,14 @@ def voice_listener_worker(
     emit = on_output or print
     notify_status = on_status or (lambda _status: None)
 
+    if sd is None:
+        emit(
+            "⚠️ Voice input disabled: PortAudio library not found "
+            "(on Ubuntu/Debian run: sudo apt install -y libportaudio2)."
+        )
+        notify_status("standby")
+        return
+
     voice_cfg = _config["voice"]
     sample_rate = int(voice_cfg["sample_rate"])
     silence_timeout = float(voice_cfg["silence_timeout"])
@@ -876,10 +1037,14 @@ def text_input_worker() -> None:
     while not stop_event.is_set():
         try:
             typed = input().strip()
-        except EOFError:
+        except (EOFError, OSError):
             break
-        if typed:
-            command_queue.put(typed)
+        if not typed:
+            continue
+        command_queue.put(typed)
+        if typed.lower() in ("q", "quit", "exit"):
+            stop_event.set()
+            break
 
 # --- MAIN LOOP ---
 
@@ -893,12 +1058,54 @@ def start_web_server() -> web_server.DaisWebServer | None:
         host=ws_cfg["host"],
         port=int(ws_cfg["port"]),
         auth_token=ws_cfg["auth_token"],
+        on_config_saved=lambda _cfg: reload_config(),
+        voices_provider=list_tts_voices,
     )
     server.start()
+    logger.info("LAN web server listening at %s", server.lan_url)
     return server
 
 
-def main() -> None:
+def reload_config() -> dict[str, Any]:
+    """Reloads config.json from disk and updates runtime globals/clients."""
+    global _config, EDGE_EXE, USER_DATA_DIR, PROFILE_DIR, DEBUG_PORT, CDP_URL
+    global WAKE_PATTERN, SYSTEM_PROMPT, client, _tts_engine, _piper_voice, _stt_model
+
+    old_whisper = dict(_config["whisper"])
+    _config = dais_config.load_config()
+    dais_logging.set_log_level(_config["logging"]["level"])
+    logger.info("Configuration reloaded (log_level=%s).", _config["logging"]["level"])
+
+    EDGE_EXE = _config["browser"]["executable"] or _default_edge_exe()
+    USER_DATA_DIR = (
+        os.path.expanduser(_config["browser"]["user_data_dir"])
+        if _config["browser"]["user_data_dir"]
+        else _default_user_data_dir()
+    )
+    PROFILE_DIR = _config["browser"]["profile_dir"]
+    DEBUG_PORT = int(_config["browser"]["debug_port"])
+    CDP_URL = f"http://localhost:{DEBUG_PORT}"
+    WAKE_PATTERN = re.compile(_config["voice"]["wake_pattern"], re.IGNORECASE)
+    SYSTEM_PROMPT = _config["llm"]["system_prompt"]
+
+    client = OpenAI(
+        base_url=_config["llm"]["base_url"],
+        api_key=_config["llm"]["api_key"],
+        timeout=float(_config["llm"]["timeout"]),
+    )
+    _tts_engine = None
+    _piper_voice = None
+    if (
+        _config["whisper"]["model"] != old_whisper.get("model")
+        or _config["whisper"]["device"] != old_whisper.get("device")
+        or _config["whisper"]["compute_type"] != old_whisper.get("compute_type")
+    ):
+        _stt_model = None
+    return _config
+
+
+def run_cli() -> None:
+    """Runs DAIS in headless terminal CLI + voice + LAN web mode."""
     dais_config.ensure_config_file()
     _get_stt_model()
     _get_vad_model()
@@ -951,10 +1158,32 @@ def main() -> None:
         print("\nShutting down agent...")
         stop_event.set()
     finally:
+        print("Shutting down agent...")
         if lan_server is not None:
             lan_server.stop()
         if _pw is not None:
             _pw.stop()
+
+
+def _can_launch_gui() -> bool:
+    if not IS_WINDOWS and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return False
+    try:
+        import PySide6  # noqa: F401, PLC0415
+
+        return True
+    except ImportError:
+        return False
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = sys.argv[1:] if argv is None else argv
+    if "--cli" not in args and _can_launch_gui():
+        import gui  # noqa: PLC0415
+
+        gui.main()
+        return
+    run_cli()
 
 
 if __name__ == "__main__":

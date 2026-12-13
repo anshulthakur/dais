@@ -1,14 +1,21 @@
 """Cross-platform (Windows & Linux) system-tray and chat GUI for DAIS."""
 
+import os
 import queue
+import signal
 import sys
 import threading
 
-from PySide6.QtCore import QEvent, QObject, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QTimer, Qt, Signal
 from PySide6.QtGui import QAction, QCloseEvent, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QDoubleSpinBox,
+    QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -17,7 +24,9 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QSpinBox,
     QSystemTrayIcon,
+    QTabWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -25,6 +34,7 @@ from PySide6.QtWidgets import (
 
 import agent
 import dais_config
+import dais_logging
 
 STATUS_META: dict[str, tuple[str, str]] = {
     "standby": ("#2ecc71", "Standby — say 'Hey Sack'"),
@@ -58,6 +68,175 @@ class AgentBridge(QObject):
     output_received = Signal(str)
     status_changed = Signal(str)
     voice_command_received = Signal(str)
+    quit_requested = Signal()
+
+
+class SettingsDialog(QDialog):
+    """Tabbed settings dialog for configuring DAIS from the desktop GUI."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("DAIS Settings")
+        self.resize(480, 420)
+        self._config = dais_config.load_config()
+
+        layout = QVBoxLayout(self)
+        tabs = QTabWidget(self)
+        layout.addWidget(tabs)
+
+        # --- LLM Tab ---
+        llm_tab = QWidget()
+        llm_form = QFormLayout(llm_tab)
+        llm_cfg = self._config["llm"]
+        self.llm_base_url = QLineEdit(str(llm_cfg["base_url"]))
+        self.llm_model = QLineEdit(str(llm_cfg["model"]))
+        self.llm_api_key = QLineEdit(str(llm_cfg["api_key"]))
+        self.llm_timeout = QDoubleSpinBox()
+        self.llm_timeout.setRange(1.0, 300.0)
+        self.llm_timeout.setValue(float(llm_cfg["timeout"]))
+        self.llm_health_timeout = QDoubleSpinBox()
+        self.llm_health_timeout.setRange(0.5, 30.0)
+        self.llm_health_timeout.setValue(float(llm_cfg.get("health_check_timeout", 2.0)))
+        self.llm_max_steps = QSpinBox()
+        self.llm_max_steps.setRange(1, 20)
+        self.llm_max_steps.setValue(int(llm_cfg.get("max_tool_steps", 5)))
+        llm_form.addRow("Base URL:", self.llm_base_url)
+        llm_form.addRow("Model:", self.llm_model)
+        llm_form.addRow("API Key:", self.llm_api_key)
+        llm_form.addRow("Timeout (s):", self.llm_timeout)
+        llm_form.addRow("Health Check Timeout (s):", self.llm_health_timeout)
+        llm_form.addRow("Max Tool Steps:", self.llm_max_steps)
+        tabs.addTab(llm_tab, "LLM")
+
+        # --- Voice & TTS Tab ---
+        voice_tab = QWidget()
+        voice_form = QFormLayout(voice_tab)
+        tts_cfg = self._config["tts"]
+        whisper_cfg = self._config["whisper"]
+        voice_cfg = self._config["voice"]
+        self.tts_enabled = QCheckBox("Enable TTS talk-back")
+        self.tts_enabled.setChecked(bool(tts_cfg["enabled"]))
+        self.tts_engine = QComboBox()
+        self.tts_engine.addItems(["auto", "piper", "pyttsx3"])
+        self.tts_engine.setCurrentText(str(tts_cfg.get("engine", "auto")).lower())
+        self.piper_model = QLineEdit(str(tts_cfg.get("piper_model", "")))
+        self.piper_model.setPlaceholderText("Path to Piper .onnx voice model")
+        self.tts_rate = QSpinBox()
+        self.tts_rate.setRange(80, 400)
+        self.tts_rate.setValue(int(tts_cfg["rate"]))
+        self.tts_volume = QDoubleSpinBox()
+        self.tts_volume.setRange(0.0, 1.0)
+        self.tts_volume.setSingleStep(0.1)
+        self.tts_volume.setValue(float(tts_cfg.get("volume", 1.0)))
+        self.tts_voice = QComboBox()
+        self.tts_voice.addItem("System Default", "")
+        for voice_id, voice_name in agent.list_tts_voices():
+            self.tts_voice.addItem(voice_name, voice_id)
+        current_voice = str(tts_cfg.get("voice_id", ""))
+        if current_voice:
+            idx = self.tts_voice.findData(current_voice)
+            if idx >= 0:
+                self.tts_voice.setCurrentIndex(idx)
+        self.whisper_model = QLineEdit(str(whisper_cfg["model"]))
+        self.whisper_local = QCheckBox("Use cached Whisper model offline")
+        self.whisper_local.setChecked(bool(whisper_cfg["local_files_only"]))
+        self.wake_pattern = QLineEdit(str(voice_cfg["wake_pattern"]))
+        voice_form.addRow(self.tts_enabled)
+        voice_form.addRow("TTS Engine:", self.tts_engine)
+        voice_form.addRow("Piper Model (.onnx):", self.piper_model)
+        voice_form.addRow("TTS Rate:", self.tts_rate)
+        voice_form.addRow("TTS Volume:", self.tts_volume)
+        voice_form.addRow("TTS Voice:", self.tts_voice)
+        voice_form.addRow("Whisper Model:", self.whisper_model)
+        voice_form.addRow(self.whisper_local)
+        voice_form.addRow("Wake Regex:", self.wake_pattern)
+        tabs.addTab(voice_tab, "Voice & TTS")
+
+        # --- Browser & Web Tab ---
+        net_tab = QWidget()
+        net_form = QFormLayout(net_tab)
+        browser_cfg = self._config["browser"]
+        ws_cfg = self._config["web_server"]
+        self.edge_exe = QLineEdit(str(browser_cfg["executable"]))
+        self.edge_exe.setPlaceholderText("Auto-detect")
+        self.edge_user_data = QLineEdit(str(browser_cfg["user_data_dir"]))
+        self.edge_user_data.setPlaceholderText("OS default")
+        self.edge_port = QSpinBox()
+        self.edge_port.setRange(1024, 65535)
+        self.edge_port.setValue(int(browser_cfg["debug_port"]))
+        self.web_enabled = QCheckBox("Enable LAN Web Server (restart)")
+        self.web_enabled.setChecked(bool(ws_cfg["enabled"]))
+        self.web_port = QSpinBox()
+        self.web_port.setRange(1024, 65535)
+        self.web_port.setValue(int(ws_cfg["port"]))
+        self.web_token = QLineEdit(str(ws_cfg["auth_token"]))
+        self.web_token.setPlaceholderText("Optional auth token")
+        self.log_level = QComboBox()
+        self.log_level.addItems(list(dais_logging.VALID_LOG_LEVELS))
+        self.log_level.setCurrentText(str(self._config["logging"]["level"]).upper())
+        net_form.addRow("Edge Executable:", self.edge_exe)
+        net_form.addRow("Edge User Data Dir:", self.edge_user_data)
+        net_form.addRow("Edge CDP Port:", self.edge_port)
+        net_form.addRow(self.web_enabled)
+        net_form.addRow("Web Server Port (restart):", self.web_port)
+        net_form.addRow("Web Auth Token:", self.web_token)
+        net_form.addRow("Log Level:", self.log_level)
+        tabs.addTab(net_tab, "Browser & LAN")
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self._save_and_accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def build_updated_config(self) -> dict:
+        """Collects form values merged onto the current config."""
+        updates = {
+            "llm": {
+                "base_url": self.llm_base_url.text().strip(),
+                "model": self.llm_model.text().strip(),
+                "api_key": self.llm_api_key.text().strip(),
+                "timeout": float(self.llm_timeout.value()),
+                "health_check_timeout": float(self.llm_health_timeout.value()),
+                "max_tool_steps": int(self.llm_max_steps.value()),
+            },
+            "tts": {
+                "enabled": self.tts_enabled.isChecked(),
+                "engine": self.tts_engine.currentText(),
+                "piper_model": self.piper_model.text().strip(),
+                "rate": int(self.tts_rate.value()),
+                "volume": float(self.tts_volume.value()),
+                "voice_id": str(self.tts_voice.currentData() or ""),
+            },
+            "whisper": {
+                "model": self.whisper_model.text().strip(),
+                "local_files_only": self.whisper_local.isChecked(),
+            },
+            "voice": {
+                "wake_pattern": self.wake_pattern.text().strip(),
+            },
+            "browser": {
+                "executable": self.edge_exe.text().strip(),
+                "user_data_dir": self.edge_user_data.text().strip(),
+                "debug_port": int(self.edge_port.value()),
+            },
+            "web_server": {
+                "enabled": self.web_enabled.isChecked(),
+                "port": int(self.web_port.value()),
+                "auth_token": self.web_token.text().strip(),
+            },
+            "logging": {
+                "level": self.log_level.currentText(),
+            },
+        }
+        return dais_config._deep_merge(dais_config.load_config(), updates)
+
+    def _save_and_accept(self) -> None:
+        updated = self.build_updated_config()
+        dais_config.save_config(updated)
+        agent.reload_config()
+        self.accept()
 
 
 class DaisMainWindow(QMainWindow):
@@ -98,11 +277,15 @@ class DaisMainWindow(QMainWindow):
         self.status_label = QLabel("Standby — say 'Hey Sack'")
         self.status_label.setStyleSheet("font-size: 14px; font-weight: 600;")
 
+        self.settings_btn = QPushButton("Settings")
+        self.settings_btn.clicked.connect(self._open_settings)
+
         self.maximize_btn = QPushButton("Open Chat (Maximize)")
         self.maximize_btn.clicked.connect(self._toggle_maximize)
 
         header_row.addWidget(self.status_dot)
         header_row.addWidget(self.status_label, stretch=1)
+        header_row.addWidget(self.settings_btn)
         header_row.addWidget(self.maximize_btn)
         root_layout.addLayout(header_row)
 
@@ -175,6 +358,10 @@ class DaisMainWindow(QMainWindow):
         maximize_action = QAction("Open Chat (Maximize)", self)
         maximize_action.triggered.connect(self._show_maximized)
         tray_menu.addAction(maximize_action)
+
+        settings_action = QAction("Settings...", self)
+        settings_action.triggered.connect(self._open_settings)
+        tray_menu.addAction(settings_action)
         tray_menu.addSeparator()
 
         self.tray_minimize_action = QAction("Minimize to Tray on Close", self, checkable=True)
@@ -186,6 +373,11 @@ class DaisMainWindow(QMainWindow):
         self.tray_boot_action.setChecked(self.start_on_boot_cb.isChecked())
         self.tray_boot_action.toggled.connect(self.start_on_boot_cb.setChecked)
         tray_menu.addAction(self.tray_boot_action)
+
+        self.tray_tts_action = QAction("TTS Talk-Back", self, checkable=True)
+        self.tray_tts_action.setChecked(bool(self._config.get("tts", {}).get("enabled", True)))
+        self.tray_tts_action.toggled.connect(self._on_tts_toggled)
+        tray_menu.addAction(self.tray_tts_action)
         tray_menu.addSeparator()
 
         quit_action = QAction("Quit DAIS", self)
@@ -203,6 +395,7 @@ class DaisMainWindow(QMainWindow):
         self.bridge.voice_command_received.connect(
             lambda cmd: self._append_chat_line(f"🗣️ [Voice] {cmd}")
         )
+        self.bridge.quit_requested.connect(self.quit_application)
 
     def _sync_chat_visibility(self) -> None:
         is_max = self.isMaximized()
@@ -215,6 +408,15 @@ class DaisMainWindow(QMainWindow):
             self.showNormal()
         else:
             self.showMaximized()
+
+    def _open_settings(self) -> None:
+        dialog = SettingsDialog(self)
+        if dialog.exec():
+            self._config = dais_config.load_config()
+            self.tray_tts_action.blockSignals(True)
+            self.tray_tts_action.setChecked(bool(self._config.get("tts", {}).get("enabled", True)))
+            self.tray_tts_action.blockSignals(False)
+            self._append_chat_line("⚙️ Settings saved & applied.")
 
     def _restore_window(self) -> None:
         self.showNormal()
@@ -241,6 +443,11 @@ class DaisMainWindow(QMainWindow):
             self.tray_minimize_action.setChecked(checked)
         self._config["minimize_on_close"] = checked
         dais_config.save_config(self._config)
+
+    def _on_tts_toggled(self, checked: bool) -> None:
+        agent.set_tts_enabled(checked)
+        self._config = dais_config.load_config()
+        self._append_chat_line(f"🔊 TTS talk-back {'enabled' if checked else 'disabled'}.")
 
     def _on_start_on_boot_toggled(self, checked: bool) -> None:
         try:
@@ -311,10 +518,12 @@ class DaisMainWindow(QMainWindow):
         agent.stop_event.set()
         self.tray_icon.hide()
         super().closeEvent(event)
+        QApplication.quit()
 
     def quit_application(self) -> None:
         self._force_quit = True
         agent.stop_event.set()
+        agent.logger.info("Shutting down DAIS GUI.")
         self.tray_icon.hide()
         self.close()
         QApplication.quit()
@@ -338,6 +547,11 @@ def _agent_worker(bridge: AgentBridge, lan_server: object | None = None) -> None
                 cmd = agent.command_queue.get(timeout=0.2)
             except queue.Empty:
                 continue
+
+            if cmd.lower() in ("q", "quit", "exit"):
+                agent.stop_event.set()
+                bridge.quit_requested.emit()
+                break
 
             agent.agent_busy.set()
             bridge.status_changed.emit("busy")
@@ -390,9 +604,23 @@ def main() -> None:
     )
     worker_thread.start()
     voice_thread.start()
+    if sys.stdin is not None and sys.stdin.isatty():
+        text_thread = threading.Thread(target=agent.text_input_worker, daemon=True)
+        text_thread.start()
 
     window.show()
-    sys.exit(app.exec())
+
+    # Keep Python responsive to SIGINT (Ctrl+C) while Qt's C++ event loop runs
+    signal.signal(signal.SIGINT, lambda *_args: window.quit_application())
+    sigint_timer = QTimer()
+    sigint_timer.timeout.connect(lambda: None)
+    sigint_timer.start(250)
+
+    exit_code = app.exec()
+    agent.stop_event.set()
+    if lan_server is not None:
+        lan_server.stop()
+    os._exit(exit_code)
 
 
 if __name__ == "__main__":

@@ -13,6 +13,8 @@
   },
   "tts": {
     "enabled": true,
+    "engine": "auto",
+    "piper_model": "",
     "rate": 175,
     "volume": 1.0,
     "voice_id": ""
@@ -28,6 +30,9 @@
     "host": "0.0.0.0",
     "port": 8765,
     "auth_token": ""
+  },
+  "logging": {
+    "level": "INFO"
   },
   "whisper": {
     "model": "small.en",

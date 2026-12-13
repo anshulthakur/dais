@@ -1,6 +1,8 @@
 import importlib
+import logging
 import os
 import queue
+import subprocess
 import sys
 import tempfile
 import types
@@ -9,6 +11,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import dais_config
+import dais_logging
 
 
 def _build_pyside6_stubs() -> dict[str, types.ModuleType]:
@@ -126,12 +129,73 @@ def _build_pyside6_stubs() -> dict[str, types.ModuleType]:
             self.clicked = _FakeSignalInstance()
 
     class _QLineEdit(_BaseWidget):
-        def __init__(self, *_args) -> None:
+        def __init__(self, text: str = "", *_args) -> None:
             super().__init__()
+            self._text = text
             self.returnPressed = _FakeSignalInstance()
 
         def clear(self) -> None:
             self._text = ""
+
+    class _QSpinBox(_BaseWidget):
+        def __init__(self, *_args) -> None:
+            super().__init__()
+            self._value = 0
+
+        def setValue(self, val) -> None:
+            self._value = val
+
+        def value(self):
+            return self._value
+
+    class _QComboBox(_BaseWidget):
+        def __init__(self, *_args) -> None:
+            super().__init__()
+            self._items: list[tuple[str, object]] = []
+            self._index = 0
+
+        def addItems(self, items: list[str]) -> None:
+            for item in items:
+                self._items.append((item, item))
+
+        def addItem(self, label: str, data: object = None) -> None:
+            self._items.append((label, data))
+
+        def findData(self, data: object) -> int:
+            for idx, (_, d) in enumerate(self._items):
+                if d == data:
+                    return idx
+            return -1
+
+        def setCurrentIndex(self, idx: int) -> None:
+            self._index = idx
+            if 0 <= idx < len(self._items):
+                self._text = self._items[idx][0]
+
+        def currentData(self) -> object:
+            if 0 <= self._index < len(self._items):
+                return self._items[self._index][1]
+            return None
+
+        def setCurrentText(self, val: str) -> None:
+            self._text = val
+
+        def currentText(self) -> str:
+            return self._text
+
+    class _QDialog(_BaseWidget):
+        def __init__(self, *_args) -> None:
+            super().__init__()
+            self.accepted = False
+
+        def accept(self) -> None:
+            self.accepted = True
+
+        def reject(self) -> None:
+            self.accepted = False
+
+        def exec(self) -> bool:
+            return self.accepted
 
     class _QTextEdit(_BaseWidget):
         def __init__(self, *_args) -> None:
@@ -164,6 +228,7 @@ def _build_pyside6_stubs() -> dict[str, types.ModuleType]:
 
     qt_core.QObject = _QObject
     qt_core.Signal = _SignalDescriptor
+    qt_core.QTimer = MagicMock()
     qt_core.QEvent = types.SimpleNamespace(Type=types.SimpleNamespace(WindowStateChange=105))
     qt_core.Qt = types.SimpleNamespace(
         GlobalColor=types.SimpleNamespace(transparent=0),
@@ -179,7 +244,19 @@ def _build_pyside6_stubs() -> dict[str, types.ModuleType]:
 
     qt_widgets.QApplication = MagicMock()
     qt_widgets.QCheckBox = _QCheckBox
-    qt_widgets.QFrame = types.SimpleNamespace(Shape=types.SimpleNamespace(StyledPanel=1))
+    qt_widgets.QComboBox = _QComboBox
+    qt_widgets.QDialog = _QDialog
+    qt_widgets.QDialogButtonBox = type(
+        "QDialogButtonBox",
+        (_BaseWidget,),
+        {
+            "StandardButton": types.SimpleNamespace(Save=1, Cancel=2),
+            "accepted": _FakeSignalInstance(),
+            "rejected": _FakeSignalInstance(),
+        },
+    )
+    qt_widgets.QDoubleSpinBox = _QSpinBox
+    qt_widgets.QFormLayout = lambda *_a: MagicMock()
     qt_widgets.QFrame = type("QFrame", (_BaseWidget,), {"Shape": types.SimpleNamespace(StyledPanel=1)})
     qt_widgets.QHBoxLayout = lambda *_a: MagicMock()
     qt_widgets.QVBoxLayout = lambda *_a: MagicMock()
@@ -189,7 +266,9 @@ def _build_pyside6_stubs() -> dict[str, types.ModuleType]:
     qt_widgets.QMenu = lambda *_a: MagicMock()
     qt_widgets.QMessageBox = MagicMock()
     qt_widgets.QPushButton = _QPushButton
+    qt_widgets.QSpinBox = _QSpinBox
     qt_widgets.QSystemTrayIcon = _QSystemTrayIcon
+    qt_widgets.QTabWidget = _BaseWidget
     qt_widgets.QTextEdit = _QTextEdit
     qt_widgets.QWidget = _BaseWidget
 
@@ -288,6 +367,29 @@ class TestDaisConfigAndAutostart(unittest.TestCase):
                     timeout=30.0,
                 )
 
+    def test_installer_scripts_present_and_valid(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        sh_path = root / "install.sh"
+        ps1_path = root / "install.ps1"
+
+        self.assertTrue(sh_path.exists())
+        self.assertTrue(ps1_path.exists())
+
+        res = subprocess.run(["bash", "-n", str(sh_path)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+
+        ps1_text = ps1_path.read_text(encoding="utf-8")
+        self.assertIn("dais_config.ensure_config_file()", ps1_text)
+        self.assertIn("dais-gui", ps1_text)
+
+        import tomllib  # noqa: PLC0415
+
+        pyproject = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+        scripts = pyproject["project"]["scripts"]
+        self.assertEqual(scripts["dais"], "agent:main")
+        self.assertEqual(scripts["dais-cli"], "agent:run_cli")
+        self.assertEqual(scripts["dais-gui"], "gui:main")
+
     def test_linux_autostart_enable_and_disable(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             with patch.dict(os.environ, {"XDG_CONFIG_HOME": tmpdir}), patch.object(
@@ -372,11 +474,13 @@ class TestDaisGui(unittest.TestCase):
             win = gui.DaisMainWindow(gui.AgentBridge())
             win.minimize_on_close_cb.setChecked(False)
             gui.agent.stop_event.clear()
+            gui.QApplication.quit.reset_mock()
 
             event = MagicMock()
             win.closeEvent(event)
             event.ignore.assert_not_called()
             self.assertTrue(gui.agent.stop_event.is_set())
+            gui.QApplication.quit.assert_called_once()
 
     def test_send_chat_command_queues_and_handles_quit(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir, patch.dict(
@@ -448,6 +552,60 @@ class TestDaisGui(unittest.TestCase):
             self.assertEqual(outputs, ["ran:hello"])
             self.assertIn("busy", statuses)
             self.assertEqual(statuses[0], "standby")
+
+    def test_agent_worker_emits_quit_requested_on_q(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir, patch.dict(
+            os.environ, {"XDG_CONFIG_HOME": tmpdir}
+        ):
+            gui = _load_gui_module()
+            bridge = gui.AgentBridge()
+            quit_calls: list[bool] = []
+            bridge.quit_requested.connect(lambda: quit_calls.append(True))
+
+            gui.agent.stop_event.clear()
+            gui.agent.command_queue = queue.Queue()
+            gui.agent.command_queue.put("q")
+
+            gui._agent_worker(bridge)
+            self.assertEqual(quit_calls, [True])
+            self.assertTrue(gui.agent.stop_event.is_set())
+
+    def test_settings_dialog_saves_and_reloads_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "config.json"
+            with patch.dict(os.environ, {"DAIS_CONFIG": str(cfg_path)}):
+                gui = _load_gui_module()
+                dlg = gui.SettingsDialog()
+                dlg.llm_model.setText("llama3.2:3b")
+                dlg.tts_enabled.setChecked(False)
+                dlg.edge_port.setValue(9555)
+                dlg.log_level.setCurrentText("DEBUG")
+
+                with patch.object(gui.agent, "reload_config") as mock_reload:
+                    dlg._save_and_accept()
+
+                self.assertTrue(dlg.accepted)
+                mock_reload.assert_called_once()
+                saved = dais_config.load_config()
+                self.assertEqual(saved["llm"]["model"], "llama3.2:3b")
+                self.assertFalse(saved["tts"]["enabled"])
+                self.assertEqual(saved["browser"]["debug_port"], 9555)
+                self.assertEqual(saved["logging"]["level"], "DEBUG")
+
+    def test_logging_setup_and_level_change(self) -> None:
+        logger = logging.getLogger("dais")
+        for h in list(logger.handlers):
+            h.close()
+        logger.handlers.clear()
+
+        configured = dais_logging.setup_logging("WARNING")
+        self.assertEqual(configured.level, logging.WARNING)
+        self.assertGreaterEqual(len(configured.handlers), 1)
+
+        dais_logging.set_log_level("DEBUG")
+        self.assertEqual(configured.level, logging.DEBUG)
+        for handler in configured.handlers:
+            self.assertEqual(handler.level, logging.DEBUG)
 
 
 if __name__ == "__main__":

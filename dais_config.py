@@ -35,6 +35,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "tts": {
         "enabled": True,
+        "engine": "auto",
+        "piper_model": "",
         "rate": 175,
         "volume": 1.0,
         "voice_id": "",
@@ -50,6 +52,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "host": "0.0.0.0",
         "port": 8765,
         "auth_token": "",
+    },
+    "logging": {
+        "level": "INFO",
     },
     "whisper": {
         "model": "small.en",
@@ -125,6 +130,7 @@ def _apply_env_overrides(config: dict[str, Any]) -> dict[str, Any]:
         "DAIS_WEB_HOST": ("web_server", "host", str),
         "DAIS_WEB_PORT": ("web_server", "port", int),
         "DAIS_WEB_TOKEN": ("web_server", "auth_token", str),
+        "DAIS_LOG_LEVEL": ("logging", "level", lambda v: v.strip().upper()),
     }
     for env_var, (section, key, caster) in env_map.items():
         val = os.environ.get(env_var)

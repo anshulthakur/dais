@@ -199,6 +199,155 @@ class TestCrossPlatformAgent(unittest.TestCase):
         self.assertIn("unreachable", outputs[0].lower())
         mock_speak.assert_called_once()
 
+    def test_missing_portaudio_degrades_gracefully(self) -> None:
+        from unittest.mock import patch as _patch  # noqa: PLC0415
+
+        stubs = _install_fake_deps()
+        stubs.pop("sounddevice", None)
+
+        real_import = __import__
+
+        def _fake_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "sounddevice":
+                raise OSError("PortAudio library not found")
+            return real_import(name, globals, locals, fromlist, level)
+
+        sys.modules.pop("agent", None)
+        with _patch.dict(sys.modules, stubs), _patch.object(sys, "platform", "linux"), _patch(
+            "builtins.__import__", side_effect=_fake_import
+        ):
+            import agent  # noqa: PLC0415
+
+        self.assertIsNone(agent.sd)
+        outputs: list[str] = []
+        agent.voice_listener_worker(on_output=outputs.append)
+        self.assertTrue(any("portaudio" in msg.lower() for msg in outputs))
+
+    def test_text_input_worker_quits_on_q(self) -> None:
+        agent = _load_agent_for_platform("linux")
+        agent.stop_event.clear()
+        while not agent.command_queue.empty():
+            agent.command_queue.get_nowait()
+
+        with patch("builtins.input", return_value="q"):
+            agent.text_input_worker()
+
+        self.assertTrue(agent.stop_event.is_set())
+        self.assertEqual(agent.command_queue.get_nowait(), "q")
+
+    def test_main_launches_gui_by_default_and_cli_with_flag(self) -> None:
+        agent = _load_agent_for_platform("linux")
+        fake_gui = types.ModuleType("gui")
+        fake_gui.main = MagicMock()
+
+        with patch.dict(sys.modules, {"gui": fake_gui}), patch.object(
+            agent, "_can_launch_gui", return_value=True
+        ), patch.object(agent, "run_cli") as mock_cli:
+            agent.main([])
+            fake_gui.main.assert_called_once()
+            mock_cli.assert_not_called()
+
+            agent.main(["--cli"])
+            mock_cli.assert_called_once()
+
+    def test_reload_config_updates_runtime_settings(self) -> None:
+        import os  # noqa: PLC0415
+        import tempfile  # noqa: PLC0415
+        from pathlib import Path  # noqa: PLC0415
+
+        agent = _load_agent_for_platform("linux")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "config.json"
+            cfg_path.write_text(
+                '{"llm": {"model": "mistral:7b"}, "browser": {"debug_port": 9666}}',
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"DAIS_CONFIG": str(cfg_path)}):
+                updated = agent.reload_config()
+        self.assertEqual(updated["llm"]["model"], "mistral:7b")
+        self.assertEqual(agent.DEBUG_PORT, 9666)
+        self.assertEqual(agent.CDP_URL, "http://localhost:9666")
+
+    def test_get_edge_context_fails_fast_when_edge_exits_without_cdp(self) -> None:
+        agent = _load_agent_for_platform("linux")
+        fake_proc = MagicMock()
+        fake_proc.poll.return_value = 0
+
+        with patch.object(agent, "is_cdp_ready", return_value=False), patch.object(
+            agent, "EDGE_EXE", "/usr/bin/microsoft-edge"
+        ), patch("os.path.exists", return_value=True), patch(
+            "subprocess.Popen", return_value=fake_proc
+        ), patch("time.sleep") as mock_sleep:
+            with self.assertRaises(RuntimeError):
+                agent.get_edge_context()
+        # Should fail immediately on process exit instead of polling 30 times
+        self.assertLessEqual(mock_sleep.call_count, 1)
+
+    def test_open_website_falls_back_to_default_browser_when_cdp_unavailable(self) -> None:
+        agent = _load_agent_for_platform("linux")
+        with patch.object(
+            agent, "get_or_open_tab", side_effect=RuntimeError("no cdp")
+        ), patch.object(agent.webbrowser, "open", return_value=True) as mock_open:
+            res = agent.open_website("example.com")
+        mock_open.assert_called_once_with("https://example.com")
+        self.assertIn("default browser", res.lower())
+
+    def test_set_tts_enabled_and_list_voices(self) -> None:
+        import os  # noqa: PLC0415
+        import tempfile  # noqa: PLC0415
+        from pathlib import Path  # noqa: PLC0415
+
+        agent = _load_agent_for_platform("linux")
+        voice = MagicMock()
+        voice.id = "en-us"
+        voice.name = "English (US)"
+        agent.pyttsx3.init.return_value.getProperty.return_value = [voice]
+
+        self.assertEqual(agent.list_tts_voices(), [("en-us", "English (US)")])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "config.json"
+            with patch.dict(os.environ, {"DAIS_CONFIG": str(cfg_path)}):
+                res_off = agent.set_tts_enabled(False)
+                self.assertIn("disabled", res_off)
+                self.assertFalse(agent._config["tts"]["enabled"])
+
+                res_on = agent.set_tts_enabled(True)
+                self.assertIn("enabled", res_on)
+                self.assertTrue(agent._config["tts"]["enabled"])
+
+    def test_clean_text_for_tts_strips_markdown_and_urls(self) -> None:
+        agent = _load_agent_for_platform("linux")
+        raw = (
+            "## **Top Results**\n"
+            "- **Python**: See [docs](https://docs.python.org/3/) and `print('hi')`\n"
+            "* *Note*: Visit https://example.com/path"
+        )
+        cleaned = agent.clean_text_for_tts(raw)
+        self.assertNotIn("*", cleaned)
+        self.assertNotIn("#", cleaned)
+        self.assertNotIn("`", cleaned)
+        self.assertNotIn("https://", cleaned)
+        self.assertIn("Top Results", cleaned)
+        self.assertIn("Python: See docs", cleaned)
+        self.assertIn("example.com", cleaned)
+
+    def test_speak_prefers_piper_and_falls_back_to_pyttsx3(self) -> None:
+        agent = _load_agent_for_platform("linux")
+        engine = MagicMock()
+        agent.pyttsx3.init.return_value = engine
+        agent._config["tts"]["enabled"] = True
+        agent._config["tts"]["engine"] = "auto"
+
+        with patch.object(agent, "_speak_with_piper", return_value=True) as mock_piper:
+            agent.speak("**Hello** world")
+            mock_piper.assert_called_once_with("Hello world")
+            engine.say.assert_not_called()
+
+        with patch.object(agent, "_speak_with_piper", return_value=False):
+            agent.speak("**Fallback** text")
+            engine.say.assert_called_once_with("Fallback text")
+
     def test_speak_respects_enabled_flag_and_handles_errors(self) -> None:
         agent = _load_agent_for_platform("linux")
         engine = MagicMock()

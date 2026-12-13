@@ -6,9 +6,12 @@ import socket
 import threading
 import urllib.parse
 from collections import deque
+from collections.abc import Callable
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+
+import dais_config
 
 WEB_UI_HTML = """<!DOCTYPE html>
 <html lang="en">
@@ -62,6 +65,52 @@ WEB_UI_HTML = """<!DOCTYPE html>
     .dot.listening { background: var(--accent); }
     .dot.busy { background: var(--busy); }
     .dot.stopped { background: var(--muted); }
+    .header-actions { display: flex; align-items: center; gap: 12px; }
+    .btn-secondary {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 6px 10px;
+      font-size: 13px;
+    }
+    #settingsPanel {
+      display: none;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      padding: 14px 16px;
+      max-height: 60dvh;
+      overflow-y: auto;
+    }
+    #settingsPanel.open { display: block; }
+    .settings-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 10px 14px;
+    }
+    .field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+    .field input[type="text"], .field input[type="number"], .field input[type="password"], .field select {
+      padding: 7px 9px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 13px;
+    }
+    .field-check {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      color: var(--text);
+      padding-top: 16px;
+    }
+    .settings-footer {
+      margin-top: 12px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    #settingsMsg { font-size: 13px; color: var(--ok); }
     #log {
       flex: 1;
       overflow-y: auto;
@@ -111,11 +160,56 @@ WEB_UI_HTML = """<!DOCTYPE html>
 <body>
   <header>
     <div class="brand">DAIS — LAN Control</div>
-    <div class="status">
-      <span id="dot" class="dot"></span>
-      <span id="statusText">standby</span>
+    <div class="header-actions">
+      <div class="status">
+        <span id="dot" class="dot"></span>
+        <span id="statusText">standby</span>
+      </div>
+      <button id="settingsBtn" class="btn-secondary" type="button">Settings</button>
     </div>
   </header>
+  <section id="settingsPanel">
+    <div class="settings-grid">
+      <label class="field">LLM Base URL<input id="cfg_llm_base_url" type="text" /></label>
+      <label class="field">LLM Model<input id="cfg_llm_model" type="text" /></label>
+      <label class="field">LLM API Key<input id="cfg_llm_api_key" type="text" /></label>
+      <label class="field">LLM Timeout (s)<input id="cfg_llm_timeout" type="number" step="0.5" /></label>
+      <label class="field">Whisper Model<input id="cfg_whisper_model" type="text" /></label>
+      <label class="field">Edge Debug Port<input id="cfg_browser_debug_port" type="number" /></label>
+      <label class="field">TTS Engine
+        <select id="cfg_tts_engine">
+          <option value="auto">auto</option>
+          <option value="piper">piper</option>
+          <option value="pyttsx3">pyttsx3</option>
+        </select>
+      </label>
+      <label class="field">Piper Model (.onnx)<input id="cfg_piper_model" type="text" placeholder="/path/to/en_IN.onnx" /></label>
+      <label class="field">TTS Rate<input id="cfg_tts_rate" type="number" /></label>
+      <label class="field">TTS Volume (0.0–1.0)<input id="cfg_tts_volume" type="number" min="0" max="1" step="0.1" /></label>
+      <label class="field">TTS Voice
+        <select id="cfg_tts_voice">
+          <option value="">System Default</option>
+        </select>
+      </label>
+      <label class="field">Web Port (restart)<input id="cfg_web_port" type="number" /></label>
+      <label class="field">Web Auth Token<input id="cfg_web_token" type="password" placeholder="optional" /></label>
+      <label class="field">Log Level
+        <select id="cfg_log_level">
+          <option value="DEBUG">DEBUG</option>
+          <option value="INFO">INFO</option>
+          <option value="WARNING">WARNING</option>
+          <option value="ERROR">ERROR</option>
+          <option value="CRITICAL">CRITICAL</option>
+        </select>
+      </label>
+      <label class="field-check"><input id="cfg_tts_enabled" type="checkbox" />TTS Talk-Back Enabled</label>
+      <label class="field-check"><input id="cfg_whisper_local" type="checkbox" />Whisper Local Files Only</label>
+    </div>
+    <div class="settings-footer">
+      <button id="saveSettingsBtn" type="button">Save Settings</button>
+      <span id="settingsMsg"></span>
+    </div>
+  </section>
   <main id="log"></main>
   <form id="cmdForm">
     <input id="cmdInput" type="text" placeholder="Type a command for DAIS..." autocomplete="off" />
@@ -127,8 +221,94 @@ WEB_UI_HTML = """<!DOCTYPE html>
     const statusTextEl = document.getElementById("statusText");
     const formEl = document.getElementById("cmdForm");
     const inputEl = document.getElementById("cmdInput");
+    const settingsBtn = document.getElementById("settingsBtn");
+    const settingsPanel = document.getElementById("settingsPanel");
+    const saveSettingsBtn = document.getElementById("saveSettingsBtn");
+    const settingsMsg = document.getElementById("settingsMsg");
     const urlToken = new URLSearchParams(window.location.search).get("token") || "";
     let lastId = 0;
+
+    async function loadSettings() {
+      const [cfgRes, voicesRes] = await Promise.all([
+        fetch("/api/config", { headers: authHeaders() }),
+        fetch("/api/voices", { headers: authHeaders() })
+      ]);
+      if (voicesRes.ok) {
+        const vData = await voicesRes.json();
+        const sel = document.getElementById("cfg_tts_voice");
+        sel.innerHTML = '<option value="">System Default</option>';
+        for (const v of (vData.voices || [])) {
+          const opt = document.createElement("option");
+          opt.value = v.id;
+          opt.textContent = v.name;
+          sel.appendChild(opt);
+        }
+      }
+      if (!cfgRes.ok) return;
+      const cfg = await cfgRes.json();
+      document.getElementById("cfg_llm_base_url").value = cfg.llm?.base_url || "";
+      document.getElementById("cfg_llm_model").value = cfg.llm?.model || "";
+      document.getElementById("cfg_llm_api_key").value = cfg.llm?.api_key || "";
+      document.getElementById("cfg_llm_timeout").value = cfg.llm?.timeout ?? 30;
+      document.getElementById("cfg_whisper_model").value = cfg.whisper?.model || "";
+      document.getElementById("cfg_whisper_local").checked = Boolean(cfg.whisper?.local_files_only);
+      document.getElementById("cfg_browser_debug_port").value = cfg.browser?.debug_port ?? 9222;
+      document.getElementById("cfg_tts_enabled").checked = Boolean(cfg.tts?.enabled);
+      document.getElementById("cfg_tts_engine").value = (cfg.tts?.engine || "auto").toLowerCase();
+      document.getElementById("cfg_piper_model").value = cfg.tts?.piper_model || "";
+      document.getElementById("cfg_tts_rate").value = cfg.tts?.rate ?? 175;
+      document.getElementById("cfg_tts_volume").value = cfg.tts?.volume ?? 1.0;
+      document.getElementById("cfg_tts_voice").value = cfg.tts?.voice_id || "";
+      document.getElementById("cfg_web_port").value = cfg.web_server?.port ?? 8765;
+      document.getElementById("cfg_web_token").value = cfg.web_server?.auth_token || "";
+      document.getElementById("cfg_log_level").value = (cfg.logging?.level || "INFO").toUpperCase();
+    }
+
+    settingsBtn.addEventListener("click", () => {
+      const opening = !settingsPanel.classList.contains("open");
+      settingsPanel.classList.toggle("open", opening);
+      settingsMsg.textContent = "";
+      if (opening) loadSettings();
+    });
+
+    saveSettingsBtn.addEventListener("click", async () => {
+      const payload = {
+        llm: {
+          base_url: document.getElementById("cfg_llm_base_url").value.trim(),
+          model: document.getElementById("cfg_llm_model").value.trim(),
+          api_key: document.getElementById("cfg_llm_api_key").value.trim(),
+          timeout: Number(document.getElementById("cfg_llm_timeout").value) || 30.0
+        },
+        whisper: {
+          model: document.getElementById("cfg_whisper_model").value.trim(),
+          local_files_only: document.getElementById("cfg_whisper_local").checked
+        },
+        browser: {
+          debug_port: Number(document.getElementById("cfg_browser_debug_port").value) || 9222
+        },
+        tts: {
+          enabled: document.getElementById("cfg_tts_enabled").checked,
+          engine: document.getElementById("cfg_tts_engine").value,
+          piper_model: document.getElementById("cfg_piper_model").value.trim(),
+          rate: Number(document.getElementById("cfg_tts_rate").value) || 175,
+          volume: Math.min(1, Math.max(0, Number(document.getElementById("cfg_tts_volume").value ?? 1.0))),
+          voice_id: document.getElementById("cfg_tts_voice").value
+        },
+        web_server: {
+          port: Number(document.getElementById("cfg_web_port").value) || 8765,
+          auth_token: document.getElementById("cfg_web_token").value.trim()
+        },
+        logging: {
+          level: document.getElementById("cfg_log_level").value
+        }
+      };
+      const res = await fetch("/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeaders() },
+        body: JSON.stringify(payload)
+      });
+      settingsMsg.textContent = res.ok ? "Settings saved & applied." : "Failed to save settings.";
+    });
 
     function authHeaders() {
       return urlToken ? { "Authorization": "Bearer " + urlToken } : {};
@@ -198,11 +378,15 @@ class DaisWebServer:
         host: str = "0.0.0.0",
         port: int = 8765,
         auth_token: str = "",
+        on_config_saved: Callable[[dict[str, Any]], None] | None = None,
+        voices_provider: Callable[[], list[tuple[str, str]]] | None = None,
     ) -> None:
         self.command_queue = command_queue
         self.host = host
         self.port = int(port)
         self.auth_token = auth_token.strip()
+        self.on_config_saved = on_config_saved
+        self.voices_provider = voices_provider
         self._lock = threading.Lock()
         self._status = "standby"
         self._next_id = 1
@@ -282,6 +466,15 @@ class DaisWebServer:
                         HTTPStatus.OK,
                         {"status": server_ref.get_status(), "lan_url": server_ref.lan_url},
                     )
+                elif parsed.path == "/api/config":
+                    self._send_json(HTTPStatus.OK, dais_config.load_config())
+                elif parsed.path == "/api/voices":
+                    voices = (
+                        [{"id": vid, "name": vname} for vid, vname in server_ref.voices_provider()]
+                        if server_ref.voices_provider is not None
+                        else []
+                    )
+                    self._send_json(HTTPStatus.OK, {"voices": voices})
                 elif parsed.path == "/api/events":
                     qs = urllib.parse.parse_qs(parsed.query)
                     try:
@@ -300,7 +493,7 @@ class DaisWebServer:
 
             def do_POST(self) -> None:  # noqa: N802
                 parsed = urllib.parse.urlparse(self.path)
-                if parsed.path != "/api/command":
+                if parsed.path not in ("/api/command", "/api/config"):
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
                     return
 
@@ -314,6 +507,22 @@ class DaisWebServer:
                     data = json.loads(raw) if raw else {}
                 except (ValueError, json.JSONDecodeError):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON"})
+                    return
+
+                if parsed.path == "/api/config":
+                    if not isinstance(data, dict):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Config must be an object"})
+                        return
+                    current = dais_config.load_config()
+                    updated = dais_config._deep_merge(current, data)
+                    dais_config.save_config(updated)
+                    server_ref.auth_token = str(
+                        updated.get("web_server", {}).get("auth_token", "")
+                    ).strip()
+                    if server_ref.on_config_saved is not None:
+                        server_ref.on_config_saved(updated)
+                    server_ref.add_event("⚙️ [Web] Settings saved & applied.")
+                    self._send_json(HTTPStatus.OK, {"ok": True, "config": updated})
                     return
 
                 cmd = str(data.get("command", "")).strip()
