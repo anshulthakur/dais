@@ -1,64 +1,157 @@
-import sys 
-import os
 import json
+import os
+import queue
+import re
+import shutil
 import subprocess
+import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
-import shutil
+from collections import deque
+from collections.abc import Callable
+from html.parser import HTMLParser
+from typing import Any
 
 import numpy as np
-import pyautogui
+import pyttsx3
 import sounddevice as sd
+import torch
 from faster_whisper import WhisperModel
 from openai import OpenAI
 from openai.types.chat import ChatCompletionToolParam
-from playwright.sync_api import BrowserContext, Page, sync_playwright
-from pycaw.pycaw import AudioUtilities
+from playwright.sync_api import BrowserContext, Page, Playwright, sync_playwright
+from silero_vad import load_silero_vad
+
+import dais_config
+import web_server
 
 IS_WINDOWS = sys.platform == "win32"
 
 if IS_WINDOWS:
+    import pyautogui
     from pycaw.pycaw import AudioUtilities
 
-    EDGE_EXE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
-    USER_DATA_DIR = r"C:\EdgeAgentData"
-else:
-    EDGE_EXE = shutil.which("microsoft-edge") or "/usr/bin/microsoft-edge"
-    USER_DATA_DIR = os.path.expanduser("~/.config/microsoft-edge-agent")
+
+def _default_edge_exe() -> str:
+    if IS_WINDOWS:
+        return shutil.which("msedge") or next(
+            (
+                p
+                for p in (
+                    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+                )
+                if os.path.exists(p)
+            ),
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        )
+    return (
+        shutil.which("microsoft-edge")
+        or shutil.which("microsoft-edge-stable")
+        or "/usr/bin/microsoft-edge"
+    )
+
+
+def _default_user_data_dir() -> str:
+    if IS_WINDOWS:
+        return os.path.join(
+            os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
+            "EdgeAgentData",
+        )
+    return os.path.expanduser("~/.config/microsoft-edge-agent")
+
+
+_config = dais_config.load_config()
 
 # --- EDGE CONFIGURATION ---
-PROFILE_DIR = "Default"
-DEBUG_PORT = 9222
+EDGE_EXE = _config["browser"]["executable"] or _default_edge_exe()
+USER_DATA_DIR = (
+    os.path.expanduser(_config["browser"]["user_data_dir"])
+    if _config["browser"]["user_data_dir"]
+    else _default_user_data_dir()
+)
+PROFILE_DIR = _config["browser"]["profile_dir"]
+DEBUG_PORT = int(_config["browser"]["debug_port"])
 CDP_URL = f"http://localhost:{DEBUG_PORT}"
-
-
-from collections import deque
-import re
-import time
-
-import numpy as np
-from silero_vad import load_silero_vad
-from typing import Any
-import sounddevice as sd
-import torch
-
-import queue
-import threading
 
 command_queue: queue.Queue[str] = queue.Queue()
 agent_busy = threading.Event()
 stop_event = threading.Event()
 
-# Load lightweight ~2 MB ONNX Silero VAD model
-# Explicit Any annotation prevents Pylance/Pyright from narrowing to SileroVADSequence
-vad_model: Any = load_silero_vad(onnx=True)
+# Lazy-initialized runtime singletons (loaded on demand / in main)
+_vad_model: Any = None
+_stt_model: WhisperModel | None = None
+_pw: Playwright | None = None
+_tts_engine: Any = None
+_tts_lock = threading.Lock()
 
 # Catch "Hey Sack" and common phonetic STT variants ("hey sac", "hey zach", "hey sag")
-WAKE_PATTERN = re.compile(r"^\s*(?:hey|hi|ok|okay)?\s*(?:sack|sac|zach|zack|sag|sec|seg)\b[,.\s!?]*", re.IGNORECASE)
+WAKE_PATTERN = re.compile(_config["voice"]["wake_pattern"], re.IGNORECASE)
+
+
+def _get_vad_model() -> Any:
+    global _vad_model
+    if _vad_model is None:
+        # Load lightweight ~2 MB ONNX Silero VAD model
+        _vad_model = load_silero_vad(onnx=True)
+    return _vad_model
+
+
+def _get_stt_model() -> WhisperModel:
+    global _stt_model
+    if _stt_model is None:
+        whisper_cfg = _config["whisper"]
+        print(f"Loading Whisper STT model ({whisper_cfg['model']})...")
+        _stt_model = WhisperModel(
+            whisper_cfg["model"],
+            device=whisper_cfg["device"],
+            compute_type=whisper_cfg["compute_type"],
+            local_files_only=bool(whisper_cfg["local_files_only"]),
+        )
+    return _stt_model
+
+
+def _get_playwright() -> Playwright:
+    global _pw
+    if _pw is None:
+        _pw = sync_playwright().start()
+    return _pw
+
+
+def _get_tts_engine() -> Any:
+    global _tts_engine
+    if _tts_engine is None:
+        tts_cfg = _config["tts"]
+        engine = pyttsx3.init()
+        engine.setProperty("rate", int(tts_cfg["rate"]))
+        engine.setProperty("volume", float(tts_cfg["volume"]))
+        if tts_cfg["voice_id"]:
+            engine.setProperty("voice", tts_cfg["voice_id"])
+        _tts_engine = engine
+    return _tts_engine
+
+
+def speak(text: str) -> None:
+    """Speaks text aloud using local TTS when enabled in config."""
+    if not _config["tts"]["enabled"]:
+        return
+    cleaned = text.strip()
+    if not cleaned:
+        return
+    try:
+        with _tts_lock:
+            engine = _get_tts_engine()
+            engine.say(cleaned)
+            engine.runAndWait()
+    except Exception:
+        # Gracefully ignore TTS backend errors (e.g., missing espeak-ng on Linux)
+        pass
+
 
 def get_speech_prob(mono_chunk: np.ndarray, sample_rate: int = 16000) -> float:
-    return float(vad_model(torch.from_numpy(mono_chunk), sample_rate).item())
+    return float(_get_vad_model()(torch.from_numpy(mono_chunk), sample_rate).item())
 
 def play_chime() -> None:
     """Plays a soft, non-blocking 880 Hz confirmation tone."""
@@ -69,19 +162,26 @@ def play_chime() -> None:
 
 def record_utterance(
     stream: sd.InputStream,
-    silence_timeout: float = 1.1,
-    max_seconds: float = 25.0,
+    silence_timeout: float | None = None,
+    max_seconds: float | None = None,
     wait_for_speech_timeout: float | None = None,
 ) -> np.ndarray | None:
     """
     Waits for speech onset via Silero VAD, keeps a 0.5s pre-roll buffer so the first
     syllable isn't clipped, and records until silence_timeout seconds of trailing silence.
     """
-    sample_rate = 16000
+    voice_cfg = _config["voice"]
+    sample_rate = int(voice_cfg["sample_rate"])
+    silence_timeout = float(
+        voice_cfg["silence_timeout"] if silence_timeout is None else silence_timeout
+    )
+    max_seconds = float(voice_cfg["max_seconds"] if max_seconds is None else max_seconds)
+    start_threshold = float(voice_cfg["start_threshold"])
+    continue_threshold = float(voice_cfg["continue_threshold"])
     chunk_size = 512  # 32 ms window required by Silero VAD at 16 kHz
     pre_roll_chunks = int(0.5 * sample_rate / chunk_size)  # ~15 chunks (0.48s)
 
-    vad_model.reset_states()
+    _get_vad_model().reset_states()
     pre_buffer: deque[np.ndarray] = deque(maxlen=pre_roll_chunks)
     recorded: list[np.ndarray] = []
 
@@ -97,7 +197,7 @@ def record_utterance(
 
         if not speech_started:
             pre_buffer.append(mono)
-            if speech_prob >= 0.5:
+            if speech_prob >= start_threshold:
                 speech_started = True
                 last_speech_time = now
                 recorded.extend(pre_buffer)
@@ -105,7 +205,7 @@ def record_utterance(
                 return None
         else:
             recorded.append(mono)
-            if speech_prob >= 0.35:  # Hysteresis threshold prevents mid-word dropouts
+            if speech_prob >= continue_threshold:  # Hysteresis threshold prevents mid-word dropouts
                 last_speech_time = now
             elif (now - last_speech_time) >= silence_timeout:
                 break
@@ -117,10 +217,11 @@ def record_utterance(
 
 
 def transcribe_audio(audio: np.ndarray) -> str:
-    segments, _ = stt_model.transcribe(
+    whisper_cfg = _config["whisper"]
+    segments, _ = _get_stt_model().transcribe(
         audio,
-        beam_size=1,
-        initial_prompt="Hey Sack. Open YouTube, browser, Linkin Park, In the End, volume.",
+        beam_size=int(whisper_cfg["beam_size"]),
+        initial_prompt=whisper_cfg["initial_prompt"],
     )
     return " ".join(seg.text for seg in segments).strip()
 
@@ -164,22 +265,6 @@ def listen_for_command() -> str:
 
             print("⏳ No command heard, returning to standby.")
 
-# 1. Initialize Local Whisper (offline from cache)
-print("Loading Whisper STT model...")
-# stt_model = WhisperModel(
-#     "base.en",
-#     device="cpu",
-#     compute_type="int8",
-#     local_files_only=True,
-# )
-stt_model = WhisperModel(
-    "small.en",  # Much stronger at band/song names; runs once online to cache, then set local_files_only=True
-    device="cpu",
-    compute_type="int8",
-)
-pw = sync_playwright().start()
-
-
 def is_cdp_ready(url: str = CDP_URL) -> bool:
     try:
         with urllib.request.urlopen(f"{url}/json/version", timeout=1) as resp:
@@ -191,6 +276,11 @@ def is_cdp_ready(url: str = CDP_URL) -> bool:
 def get_edge_context() -> BrowserContext:
     """Connects to an already-running Edge instance, or launches it with our profile."""
     if not is_cdp_ready():
+        if not EDGE_EXE or not os.path.exists(EDGE_EXE):
+            raise RuntimeError(
+                f"Microsoft Edge executable not found at '{EDGE_EXE}'. "
+                "Install Microsoft Edge or ensure it is on PATH."
+            )
         print("Edge not running on debug port. Launching Edge...")
         subprocess.Popen(
             [
@@ -201,6 +291,7 @@ def get_edge_context() -> BrowserContext:
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            start_new_session=not IS_WINDOWS,
         )
         # Poll until Edge's CDP endpoint is ready (up to 15 seconds)
         for _ in range(30):
@@ -210,7 +301,7 @@ def get_edge_context() -> BrowserContext:
         else:
             raise RuntimeError(f"Edge failed to open debug port {DEBUG_PORT} in time.")
 
-    browser = pw.chromium.connect_over_cdp(CDP_URL)
+    browser = _get_playwright().chromium.connect_over_cdp(CDP_URL)
     return browser.contexts[0]
 
 
@@ -291,10 +382,15 @@ def set_system_volume(level: int) -> str:
         device.EndpointVolume.SetMasterVolumeLevelScalar(clamped / 100.0, None)  # type: ignore[union-attr]
     else:
         # Works on both PulseAudio and PipeWire (pipewire-pulse) in Ubuntu
-        subprocess.run(
-            ["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{clamped}%"],
-            check=True,
-        )
+        try:
+            subprocess.run(
+                ["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{clamped}%"],
+                check=True,
+            )
+        except FileNotFoundError:
+            return "Could not set volume: 'pactl' is not installed."
+        except subprocess.CalledProcessError as e:
+            return f"Failed to set system volume: {e}"
     return f"System volume set to {clamped}%."
 
 
@@ -302,8 +398,6 @@ def media_control(action: str) -> str:
     """Controls media playback: 'playpause', 'next', 'prev', or 'mute'."""
     act = action.lower()
     if IS_WINDOWS:
-        import pyautogui
-
         key_map = {
             "playpause": "playpause",
             "pause": "playpause",
@@ -317,24 +411,168 @@ def media_control(action: str) -> str:
             return f"Unknown media action: {action}"
         pyautogui.press(key)
     else:
-        if act == "mute":
-            subprocess.run(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"], check=True)
-        elif act in ("playpause", "play", "pause"):
-            subprocess.run(["playerctl", "play-pause"], check=True)
-        elif act == "next":
-            subprocess.run(["playerctl", "next"], check=True)
-        elif act == "prev":
-            subprocess.run(["playerctl", "previous"], check=True)
-        else:
+        cmd_map = {
+            "mute": ["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"],
+            "playpause": ["playerctl", "play-pause"],
+            "play": ["playerctl", "play-pause"],
+            "pause": ["playerctl", "play-pause"],
+            "next": ["playerctl", "next"],
+            "prev": ["playerctl", "previous"],
+        }
+        cmd = cmd_map.get(act)
+        if not cmd:
             return f"Unknown media action: {action}"
+        try:
+            subprocess.run(cmd, check=True)
+        except FileNotFoundError:
+            return f"Could not execute media action '{action}': '{cmd[0]}' is not installed."
+        except subprocess.CalledProcessError as e:
+            return f"Failed to execute media action '{action}': {e}"
     return f"Executed media action: {action}"
+
+class _HTMLTextExtractor(HTMLParser):
+    """Extracts visible text from HTML while skipping script/style blocks."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._skip_depth = 0
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() in ("script", "style", "noscript"):
+            self._skip_depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() in ("script", "style", "noscript") and self._skip_depth > 0:
+            self._skip_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0:
+            text = data.strip()
+            if text:
+                self._parts.append(text)
+
+    def get_text(self) -> str:
+        return re.sub(r"\s+", " ", " ".join(self._parts)).strip()
+
+
+class _DuckDuckGoLiteParser(HTMLParser):
+    """Parses result links and snippets from DuckDuckGo Lite HTML."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.results: list[tuple[str, str, str]] = []
+        self._in_link = False
+        self._in_snippet = False
+        self._current_href = ""
+        self._current_title: list[str] = []
+        self._current_snippet: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = dict(attrs)
+        cls = attr_map.get("class") or ""
+        if tag == "a" and "result-link" in cls:
+            self._in_link = True
+            self._current_href = attr_map.get("href") or ""
+            self._current_title = []
+        elif tag == "td" and "result-snippet" in cls:
+            self._in_snippet = True
+            self._current_snippet = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a" and self._in_link:
+            self._in_link = False
+            title = re.sub(r"\s+", " ", "".join(self._current_title)).strip()
+            if title and self._current_href:
+                self.results.append((title, self._current_href, ""))
+        elif tag == "td" and self._in_snippet:
+            self._in_snippet = False
+            snippet = re.sub(r"\s+", " ", "".join(self._current_snippet)).strip()
+            if self.results and snippet:
+                title, href, _ = self.results[-1]
+                self.results[-1] = (title, href, snippet)
+
+    def handle_data(self, data: str) -> None:
+        if self._in_link:
+            self._current_title.append(data)
+        elif self._in_snippet:
+            self._current_snippet.append(data)
+
+
+def _http_get_text(url: str) -> str:
+    web_cfg = _config["web"]
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": web_cfg["user_agent"]},
+    )
+    with urllib.request.urlopen(req, timeout=float(web_cfg["timeout"])) as resp:
+        charset = resp.headers.get_content_charset() or "utf-8"
+        return resp.read().decode(charset, errors="replace")
+
+
+def web_search(query: str, max_results: int | None = None) -> str:
+    """Searches the web via DuckDuckGo Lite and returns top result titles, URLs, and snippets."""
+    limit = int(
+        _config["web"]["max_search_results"] if max_results is None else max_results
+    )
+    encoded = urllib.parse.quote_plus(query.strip())
+    if not encoded:
+        return "Search query cannot be empty."
+    try:
+        html_body = _http_get_text(f"https://lite.duckduckgo.com/lite/?q={encoded}")
+    except Exception as exc:
+        return f"Web search failed: {exc}"
+
+    parser = _DuckDuckGoLiteParser()
+    parser.feed(html_body)
+    if not parser.results:
+        return f"No web results found for '{query}'."
+
+    lines: list[str] = []
+    for idx, (title, href, snippet) in enumerate(parser.results[:limit], 1):
+        entry = f"{idx}. {title} ({href})"
+        if snippet:
+            entry += f" — {snippet}"
+        lines.append(entry)
+    return "\n".join(lines)
+
+
+def fetch_webpage(url: str, max_chars: int | None = None) -> str:
+    """Fetches a webpage and returns its readable plain text."""
+    target = url.strip()
+    if not target:
+        return "URL cannot be empty."
+    parsed = urllib.parse.urlparse(target)
+    if not parsed.scheme:
+        target = "https://" + target
+        parsed = urllib.parse.urlparse(target)
+    if parsed.scheme not in ("http", "https"):
+        return f"Unsupported URL scheme: {parsed.scheme}"
+
+    limit = int(_config["web"]["max_fetch_chars"] if max_chars is None else max_chars)
+    try:
+        html_body = _http_get_text(target)
+    except Exception as exc:
+        return f"Failed to fetch '{target}': {exc}"
+
+    extractor = _HTMLTextExtractor()
+    extractor.feed(html_body)
+    text = extractor.get_text()
+    if not text:
+        return f"No readable text found at {target}."
+    if len(text) > limit:
+        return text[:limit].rstrip() + "..."
+    return text
+
 
 AVAILABLE_TOOLS = {
     "play_youtube": play_youtube,
     "open_website": open_website,
-    "open_windows_app": open_desktop_app,
+    "open_desktop_app": open_desktop_app,
     "set_system_volume": set_system_volume,
     "media_control": media_control,
+    "web_search": web_search,
+    "fetch_webpage": fetch_webpage,
 }
 
 # --- VOICE RECORDING & TRANSCRIPTION ---
@@ -345,7 +583,7 @@ def listen_from_mic(duration: int = 5, fs: int = 16000) -> str:
     recording = sd.rec(int(duration * fs), samplerate=fs, channels=1, dtype="float32")
     sd.wait()
     audio = np.squeeze(recording)
-    segments, _ = stt_model.transcribe(audio, beam_size=1)
+    segments, _ = _get_stt_model().transcribe(audio, beam_size=1)
     text = " ".join(seg.text for seg in segments).strip()
     print(f"🗣️ You said: {text}")
     return text
@@ -353,16 +591,12 @@ def listen_from_mic(duration: int = 5, fs: int = 16000) -> str:
 
 # --- LLM PLANNER & EXECUTOR ---
 
-SYSTEM_PROMPT = """
-You are a fast, local Windows PC control assistant.
-Convert the user's instruction into one or more tool calls in the exact order needed.
-Only use the provided tools. Be concise.
-"""
+SYSTEM_PROMPT = _config["llm"]["system_prompt"]
 
 client = OpenAI(
-    base_url="http://192.168.111.150:11434/v1",
-    api_key="ollama",
-    timeout=30.0,
+    base_url=_config["llm"]["base_url"],
+    api_key=_config["llm"]["api_key"],
+    timeout=float(_config["llm"]["timeout"]),
 )
 
 TOOLS_SCHEMA: list[ChatCompletionToolParam] = [
@@ -397,14 +631,14 @@ TOOLS_SCHEMA: list[ChatCompletionToolParam] = [
     {
         "type": "function",
         "function": {
-            "name": "open_windows_app",
-            "description": "Launches a local Windows desktop executable or program (e.g., notepad, calculator, spotify, vlc). Never use for websites or URLs.",
+            "name": "open_desktop_app",
+            "description": "Launches a local desktop executable or program (e.g., notepad, calculator, spotify, vlc). Never use for websites or URLs.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "app_name": {
                         "type": "string",
-                        "description": "Local Windows desktop application or executable name",
+                        "description": "Local desktop application or executable name",
                     }
                 },
                 "required": ["app_name"],
@@ -415,7 +649,7 @@ TOOLS_SCHEMA: list[ChatCompletionToolParam] = [
         "type": "function",
         "function": {
             "name": "set_system_volume",
-            "description": "Sets Windows master volume percentage between 0 and 100.",
+            "description": "Sets system master volume percentage between 0 and 100.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -439,49 +673,165 @@ TOOLS_SCHEMA: list[ChatCompletionToolParam] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Searches the web and returns top result titles, URLs, and snippets.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Web search query"},
+                    "max_results": {"type": "integer", "description": "Maximum number of results"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch_webpage",
+            "description": "Fetches a webpage URL and returns its readable plain text.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "HTTP or HTTPS webpage URL"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
 ]
 
 
-def process_instruction(user_input: str) -> None:
+def check_llm_health(timeout: float | None = None) -> tuple[bool, str]:
+    """Checks whether the configured OpenAI-compatible LLM endpoint is responding."""
+    llm_cfg = _config["llm"]
+    base_url = str(llm_cfg["base_url"]).rstrip("/")
+    check_timeout = float(
+        llm_cfg.get("health_check_timeout", 2.0) if timeout is None else timeout
+    )
+    headers: dict[str, str] = {}
+    if llm_cfg.get("api_key"):
+        headers["Authorization"] = f"Bearer {llm_cfg['api_key']}"
+    req = urllib.request.Request(f"{base_url}/models", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=check_timeout) as resp:
+            if 200 <= resp.status < 300:
+                return True, ""
+            return False, f"HTTP {resp.status}"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def process_instruction(
+    user_input: str,
+    on_output: Callable[[str], None] | None = None,
+) -> None:
     if not user_input:
         return
 
-    response = client.chat.completions.create(
-        model="qwen3.5:4b",
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_input},
-        ],
-        tools=TOOLS_SCHEMA,
-        reasoning_effort="none",
-    )
+    emit = on_output or print
+    llm_cfg = _config["llm"]
 
-    msg = response.choices[0].message
-    if not msg.tool_calls:
-        print(f"🤖 Assistant: {msg.content}")
+    healthy, reason = check_llm_health()
+    if not healthy:
+        emit(f"⚠️ LLM server is unreachable ({llm_cfg['base_url']}): {reason}")
+        speak("LLM server is unreachable.")
         return
 
-    for idx, call in enumerate(msg.tool_calls, 1):
-        if call.type != "function":
-            continue
-        func_name = call.function.name
-        args = json.loads(call.function.arguments)
-        print(f"⚙️ Step {idx}: {func_name}({args})")
-        if func_name in AVAILABLE_TOOLS:
-            result = AVAILABLE_TOOLS[func_name](**args)
-            print(f"   ✅ {result}")
+    max_steps = max(1, int(llm_cfg.get("max_tool_steps", 5)))
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": user_input},
+    ]
+    last_tool_result = ""
+
+    for _ in range(max_steps):
+        response = client.chat.completions.create(
+            model=llm_cfg["model"],
+            messages=messages,
+            tools=TOOLS_SCHEMA,
+            reasoning_effort=llm_cfg["reasoning_effort"],
+        )
+
+        msg = response.choices[0].message
+        if not msg.tool_calls:
+            reply = (msg.content or "").strip()
+            emit(f"🤖 Assistant: {reply}")
+            speak(reply)
+            return
+
+        messages.append(
+            {
+                "role": "assistant",
+                "content": msg.content or "",
+                "tool_calls": [
+                    {
+                        "id": call.id,
+                        "type": "function",
+                        "function": {
+                            "name": call.function.name,
+                            "arguments": call.function.arguments,
+                        },
+                    }
+                    for call in msg.tool_calls
+                    if call.type == "function"
+                ],
+            }
+        )
+
+        for idx, call in enumerate(msg.tool_calls, 1):
+            if call.type != "function":
+                continue
+            func_name = call.function.name
+            args = json.loads(call.function.arguments)
+            emit(f"⚙️ Step {idx}: {func_name}({args})")
+            if func_name in AVAILABLE_TOOLS:
+                result = str(AVAILABLE_TOOLS[func_name](**args))
+            else:
+                result = f"Unknown tool: {func_name}"
+            last_tool_result = result
+            emit(f"   ✅ {result}")
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": result,
+                }
+            )
+
+    if last_tool_result:
+        speak(last_tool_result)
 
 
-def voice_listener_worker() -> None:
+def voice_listener_worker(
+    on_status: Callable[[str], None] | None = None,
+    on_voice_command: Callable[[str], None] | None = None,
+    on_output: Callable[[str], None] | None = None,
+) -> None:
     """Background daemon thread that listens for 'Hey Sack' and pushes commands to the queue."""
-    with sd.InputStream(samplerate=16000, channels=1, dtype="float32", blocksize=512) as stream:
+    emit = on_output or print
+    notify_status = on_status or (lambda _status: None)
+
+    voice_cfg = _config["voice"]
+    sample_rate = int(voice_cfg["sample_rate"])
+    silence_timeout = float(voice_cfg["silence_timeout"])
+    follow_up_silence_timeout = float(voice_cfg["follow_up_silence_timeout"])
+    follow_up_wait_timeout = float(voice_cfg["follow_up_wait_timeout"])
+
+    notify_status("standby")
+    with sd.InputStream(
+        samplerate=sample_rate, channels=1, dtype="float32", blocksize=512
+    ) as stream:
         while not stop_event.is_set():
             # Skip listening while an action is actively executing
             if agent_busy.is_set():
                 time.sleep(0.1)
                 continue
 
-            utterance = record_utterance(stream, silence_timeout=1.1)
+            utterance = record_utterance(stream, silence_timeout=silence_timeout)
             if utterance is None or len(utterance) < 4000 or agent_busy.is_set():
                 continue
 
@@ -496,18 +846,28 @@ def voice_listener_worker() -> None:
             command = transcript[match.end():].strip()
             if command:
                 play_chime()
-                print(f"\n🗣️ [Voice] {command}")
+                emit(f"\n🗣️ [Voice] {command}")
+                if on_voice_command is not None:
+                    on_voice_command(command)
                 command_queue.put(command)
                 continue
 
             # Two-step: user said "Hey Sack" and paused
             play_chime()
-            print("\n👂 Listening for your command...")
-            follow_up = record_utterance(stream, silence_timeout=1.2, wait_for_speech_timeout=6.0)
+            notify_status("listening")
+            emit("\n👂 Listening for your command...")
+            follow_up = record_utterance(
+                stream,
+                silence_timeout=follow_up_silence_timeout,
+                wait_for_speech_timeout=follow_up_wait_timeout,
+            )
+            notify_status("standby")
             if follow_up is not None and len(follow_up) >= 4000:
                 command = transcribe_audio(follow_up)
                 if command:
-                    print(f"🗣️ [Voice] {command}")
+                    emit(f"🗣️ [Voice] {command}")
+                    if on_voice_command is not None:
+                        on_voice_command(command)
                     command_queue.put(command)
 
 
@@ -523,11 +883,46 @@ def text_input_worker() -> None:
 
 # --- MAIN LOOP ---
 
-if __name__ == "__main__":
+def start_web_server() -> web_server.DaisWebServer | None:
+    """Starts the LAN web server if enabled in config."""
+    ws_cfg = _config["web_server"]
+    if not ws_cfg["enabled"]:
+        return None
+    server = web_server.DaisWebServer(
+        command_queue=command_queue,
+        host=ws_cfg["host"],
+        port=int(ws_cfg["port"]),
+        auth_token=ws_cfg["auth_token"],
+    )
+    server.start()
+    return server
+
+
+def main() -> None:
+    dais_config.ensure_config_file()
+    _get_stt_model()
+    _get_vad_model()
+    _get_playwright()
+    lan_server = start_web_server()
+
+    def _emit_both(text: str) -> None:
+        print(text)
+        if lan_server is not None:
+            lan_server.add_event(text)
+
     print("\n=== Dual Voice ('Hey Sack') & Text Agent Ready ===")
+    if lan_server is not None:
+        print(f"🌐 LAN Web UI: {lan_server.lan_url}")
     print("Type any command + Enter, OR say 'Hey Sack, ...' anytime. Type 'q' to quit.\n")
 
-    voice_thread = threading.Thread(target=voice_listener_worker, daemon=True)
+    voice_thread = threading.Thread(
+        target=voice_listener_worker,
+        kwargs={
+            "on_status": (lan_server.set_status if lan_server is not None else None),
+            "on_output": _emit_both,
+        },
+        daemon=True,
+    )
     text_thread = threading.Thread(target=text_input_worker, daemon=True)
     voice_thread.start()
     text_thread.start()
@@ -544,12 +939,23 @@ if __name__ == "__main__":
                 break
 
             agent_busy.set()
+            if lan_server is not None:
+                lan_server.set_status("busy")
             try:
-                process_instruction(cmd)
+                process_instruction(cmd, on_output=_emit_both)
             finally:
                 agent_busy.clear()
+                if lan_server is not None and not stop_event.is_set():
+                    lan_server.set_status("standby")
     except KeyboardInterrupt:
         print("\nShutting down agent...")
         stop_event.set()
     finally:
-        pw.stop()
+        if lan_server is not None:
+            lan_server.stop()
+        if _pw is not None:
+            _pw.stop()
+
+
+if __name__ == "__main__":
+    main()

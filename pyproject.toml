@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dais"
+version = "0.1.0"
+description = "DAIS (Do As I Say): Lightweight local voice and text AI PC control assistant."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "faster-whisper",
+    "numpy",
+    "openai",
+    "playwright",
+    "PySide6",
+    "pyttsx3",
+    "silero-vad",
+    "sounddevice",
+    "torch",
+    "pyautogui; sys_platform == 'win32'",
+    "pycaw; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+]
+
+[project.scripts]
+dais = "agent:main"
+dais-gui = "gui:main"
+
+[tool.setuptools]
+py-modules = ["agent", "dais_config", "gui", "web_server"]

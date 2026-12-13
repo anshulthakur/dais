@@ -1,0 +1,56 @@
+{
+  "minimize_on_close": true,
+  "start_on_boot": false,
+  "llm": {
+    "base_url": "http://localhost:11434/v1",
+    "api_key": "ollama",
+    "model": "qwen3.5:4b",
+    "timeout": 30.0,
+    "health_check_timeout": 2.0,
+    "reasoning_effort": "none",
+    "max_tool_steps": 5,
+    "system_prompt": "You are a fast, local PC control assistant.\nConvert the user's instruction into one or more tool calls in the exact order needed.\nOnly use the provided tools. Be concise."
+  },
+  "tts": {
+    "enabled": true,
+    "rate": 175,
+    "volume": 1.0,
+    "voice_id": ""
+  },
+  "web": {
+    "timeout": 10.0,
+    "max_search_results": 5,
+    "max_fetch_chars": 4000,
+    "user_agent": "Mozilla/5.0 (compatible; DAIS/0.1)"
+  },
+  "web_server": {
+    "enabled": true,
+    "host": "0.0.0.0",
+    "port": 8765,
+    "auth_token": ""
+  },
+  "whisper": {
+    "model": "small.en",
+    "device": "cpu",
+    "compute_type": "int8",
+    "local_files_only": false,
+    "beam_size": 1,
+    "initial_prompt": "Hey Sack. Open YouTube, browser, Linkin Park, In the End, volume."
+  },
+  "browser": {
+    "executable": "",
+    "user_data_dir": "",
+    "profile_dir": "Default",
+    "debug_port": 9222
+  },
+  "voice": {
+    "wake_pattern": "^\\s*(?:hey|hi|ok|okay)?\\s*(?:sack|sac|zach|zack|sag|sec|seg)\\b[,\\.\\s!?]*",
+    "sample_rate": 16000,
+    "silence_timeout": 1.1,
+    "follow_up_silence_timeout": 1.2,
+    "follow_up_wait_timeout": 6.0,
+    "max_seconds": 25.0,
+    "start_threshold": 0.5,
+    "continue_threshold": 0.35
+  }
+}
