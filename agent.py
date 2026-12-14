@@ -88,6 +88,8 @@ CDP_URL = f"http://localhost:{DEBUG_PORT}"
 command_queue: queue.Queue[str] = queue.Queue()
 agent_busy = threading.Event()
 stop_event = threading.Event()
+llm_online = threading.Event()
+health_check_requested = threading.Event()
 
 # Lazy-initialized runtime singletons (loaded on demand / in main)
 _vad_model: Any = None
@@ -875,6 +877,33 @@ def check_llm_health(timeout: float | None = None) -> tuple[bool, str]:
         return False, str(exc)
 
 
+def refresh_llm_health(
+    on_status: Callable[[str], None] | None = None,
+    on_output: Callable[[str], None] | None = None,
+    *,
+    announce: bool = True,
+) -> tuple[bool, str]:
+    """Checks LLM reachability, updates llm_online, and notifies status/output."""
+    healthy, reason = check_llm_health()
+    base_url = _config["llm"]["base_url"]
+    if healthy:
+        was_offline = not llm_online.is_set()
+        llm_online.set()
+        if on_status is not None:
+            on_status("standby")
+        if announce and was_offline and on_output is not None:
+            on_output(f"✅ LLM server reachable ({base_url}). DAIS is ready.")
+        return True, ""
+
+    llm_online.clear()
+    logger.warning("LLM server unreachable (%s): %s", base_url, reason)
+    if on_status is not None:
+        on_status("offline")
+    if announce and on_output is not None:
+        on_output(f"⚠️ LLM server is unreachable ({base_url}): {reason} — DAIS is offline.")
+    return False, reason
+
+
 def process_instruction(
     user_input: str,
     on_output: Callable[[str], None] | None = None,
@@ -887,10 +916,12 @@ def process_instruction(
 
     healthy, reason = check_llm_health()
     if not healthy:
+        llm_online.clear()
         logger.warning("LLM server unreachable (%s): %s", llm_cfg["base_url"], reason)
         emit(f"⚠️ LLM server is unreachable ({llm_cfg['base_url']}): {reason}")
         speak("LLM server is unreachable.")
         return
+    llm_online.set()
 
     logger.info("Processing instruction: %s", user_input)
 
@@ -973,7 +1004,8 @@ def voice_listener_worker(
             "⚠️ Voice input disabled: PortAudio library not found "
             "(on Ubuntu/Debian run: sudo apt install -y libportaudio2)."
         )
-        notify_status("standby")
+        if llm_online.is_set():
+            notify_status("standby")
         return
 
     voice_cfg = _config["voice"]
@@ -982,13 +1014,14 @@ def voice_listener_worker(
     follow_up_silence_timeout = float(voice_cfg["follow_up_silence_timeout"])
     follow_up_wait_timeout = float(voice_cfg["follow_up_wait_timeout"])
 
-    notify_status("standby")
+    if llm_online.is_set():
+        notify_status("standby")
     with sd.InputStream(
         samplerate=sample_rate, channels=1, dtype="float32", blocksize=512
     ) as stream:
         while not stop_event.is_set():
-            # Skip listening while an action is actively executing
-            if agent_busy.is_set():
+            # Skip listening while an action is actively executing or LLM is offline
+            if agent_busy.is_set() or not llm_online.is_set():
                 time.sleep(0.1)
                 continue
 
@@ -1101,7 +1134,70 @@ def reload_config() -> dict[str, Any]:
         or _config["whisper"]["compute_type"] != old_whisper.get("compute_type")
     ):
         _stt_model = None
+    health_check_requested.set()
     return _config
+
+
+def run_command_loop(
+    on_status: Callable[[str], None] | None = None,
+    on_output: Callable[[str], None] | None = None,
+    on_quit: Callable[[], None] | None = None,
+    retry_interval: float = 10.0,
+) -> None:
+    """Processes queued commands only while the LLM server is reachable."""
+    emit = on_output or print
+    notify_status = on_status or (lambda _status: None)
+
+    health_check_requested.clear()
+    refresh_llm_health(on_status=notify_status, on_output=emit, announce=True)
+    last_check = time.monotonic()
+
+    while not stop_event.is_set():
+        now = time.monotonic()
+        if health_check_requested.is_set():
+            health_check_requested.clear()
+            refresh_llm_health(on_status=notify_status, on_output=emit, announce=True)
+            last_check = now
+        elif not llm_online.is_set() and (now - last_check) >= retry_interval:
+            # Re-check silently while offline; announce only if server comes back online
+            healthy, _ = refresh_llm_health(
+                on_status=notify_status, on_output=emit, announce=False
+            )
+            if healthy:
+                emit(f"✅ LLM server reachable ({_config['llm']['base_url']}). DAIS is ready.")
+            last_check = now
+
+        try:
+            cmd = command_queue.get(timeout=0.2)
+        except queue.Empty:
+            continue
+
+        if cmd.lower() in ("q", "quit", "exit"):
+            stop_event.set()
+            if on_quit is not None:
+                on_quit()
+            break
+
+        if not llm_online.is_set():
+            healthy, _ = refresh_llm_health(
+                on_status=notify_status, on_output=emit, announce=False
+            )
+            last_check = time.monotonic()
+            if not healthy:
+                emit("⚠️ DAIS is offline (LLM server unreachable). Request ignored.")
+                continue
+            emit(f"✅ LLM server reachable ({_config['llm']['base_url']}). DAIS is ready.")
+
+        agent_busy.set()
+        notify_status("busy")
+        try:
+            process_instruction(cmd, on_output=emit)
+        except Exception as exc:
+            emit(f"❌ Error: {exc}")
+        finally:
+            agent_busy.clear()
+            if not stop_event.is_set():
+                notify_status("standby" if llm_online.is_set() else "offline")
 
 
 def run_cli() -> None:
@@ -1135,25 +1231,10 @@ def run_cli() -> None:
     text_thread.start()
 
     try:
-        while not stop_event.is_set():
-            try:
-                cmd = command_queue.get(timeout=0.2)
-            except queue.Empty:
-                continue
-
-            if cmd.lower() in ("q", "quit", "exit"):
-                stop_event.set()
-                break
-
-            agent_busy.set()
-            if lan_server is not None:
-                lan_server.set_status("busy")
-            try:
-                process_instruction(cmd, on_output=_emit_both)
-            finally:
-                agent_busy.clear()
-                if lan_server is not None and not stop_event.is_set():
-                    lan_server.set_status("standby")
+        run_command_loop(
+            on_status=(lan_server.set_status if lan_server is not None else None),
+            on_output=_emit_both,
+        )
     except KeyboardInterrupt:
         print("\nShutting down agent...")
         stop_event.set()

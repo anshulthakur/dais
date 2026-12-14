@@ -18,6 +18,7 @@ WEB_UI_HTML = """<!DOCTYPE html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" type="image/png" href="/favicon.ico" />
   <title>DAIS — LAN Remote</title>
   <style>
     :root {
@@ -64,6 +65,7 @@ WEB_UI_HTML = """<!DOCTYPE html>
     }
     .dot.listening { background: var(--accent); }
     .dot.busy { background: var(--busy); }
+    .dot.offline { background: #e74c3c; }
     .dot.stopped { background: var(--muted); }
     .header-actions { display: flex; align-items: center; gap: 12px; }
     .btn-secondary {
@@ -457,6 +459,22 @@ class DaisWebServer:
                     self.wfile.write(html_bytes)
                     return
 
+                if parsed.path == "/favicon.ico":
+                    icon_path = dais_config.get_icon_path()
+                    if icon_path is None:
+                        self.send_error(HTTPStatus.NOT_FOUND)
+                        return
+                    icon_bytes = icon_path.read_bytes()
+                    content_type = (
+                        "image/x-icon" if icon_path.suffix == ".ico" else "image/png"
+                    )
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(icon_bytes)))
+                    self.end_headers()
+                    self.wfile.write(icon_bytes)
+                    return
+
                 if not server_ref._is_authorized(self):
                     self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
                     return
@@ -523,6 +541,13 @@ class DaisWebServer:
                         server_ref.on_config_saved(updated)
                     server_ref.add_event("⚙️ [Web] Settings saved & applied.")
                     self._send_json(HTTPStatus.OK, {"ok": True, "config": updated})
+                    return
+
+                if server_ref.get_status() == "offline":
+                    self._send_json(
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                        {"ok": False, "error": "DAIS is offline (LLM server unreachable)"},
+                    )
                     return
 
                 cmd = str(data.get("command", "")).strip()

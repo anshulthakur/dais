@@ -171,6 +171,17 @@ def ensure_config_file() -> Path:
     return path
 
 
+def get_icon_path(prefer_ico: bool = False) -> Path | None:
+    """Returns the path to the DAIS application icon if present."""
+    assets_dir = Path(__file__).resolve().parent / "assets"
+    candidates = ["dais.ico", "dais.png"] if prefer_ico else ["dais.png", "dais.ico"]
+    for name in candidates:
+        path = assets_dir / name
+        if path.exists():
+            return path
+    return None
+
+
 def get_linux_autostart_path() -> Path:
     """Returns the XDG autostart .desktop file path on Linux."""
     config_home = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
@@ -219,12 +230,15 @@ def set_autostart(enabled: bool, command: str | None = None) -> None:
     desktop_path = get_linux_autostart_path()
     if enabled:
         desktop_path.parent.mkdir(parents=True, exist_ok=True)
+        icon_path = get_icon_path()
+        icon_line = f"Icon={icon_path}\n" if icon_path is not None else ""
         desktop_content = (
             "[Desktop Entry]\n"
             "Type=Application\n"
             f"Name={APP_NAME}\n"
             "Comment=Do As I Say - Local Voice & Text AI Assistant\n"
             f"Exec={cmd}\n"
+            f"{icon_line}"
             "Terminal=false\n"
             "X-GNOME-Autostart-enabled=true\n"
         )

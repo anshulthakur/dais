@@ -57,6 +57,13 @@ def _build_pyside6_stubs() -> dict[str, types.ModuleType]:
             self._minimized = False
             self._text = ""
             self._checked = False
+            self._enabled = True
+
+        def setEnabled(self, val: bool) -> None:
+            self._enabled = val
+
+        def isEnabled(self) -> bool:
+            return self._enabled
 
         def setVisible(self, val: bool) -> None:
             self._visible = val
@@ -390,6 +397,80 @@ class TestDaisConfigAndAutostart(unittest.TestCase):
         self.assertEqual(scripts["dais-cli"], "agent:run_cli")
         self.assertEqual(scripts["dais-gui"], "gui:main")
 
+    def test_app_icon_assets_and_helpers(self) -> None:
+        png_path = dais_config.get_icon_path(prefer_ico=False)
+        ico_path = dais_config.get_icon_path(prefer_ico=True)
+        self.assertIsNotNone(png_path)
+        self.assertIsNotNone(ico_path)
+        self.assertTrue(png_path.exists())
+        self.assertTrue(ico_path.exists())
+
+        with tempfile.TemporaryDirectory() as tmpdir, patch.dict(
+            os.environ, {"XDG_CONFIG_HOME": tmpdir}
+        ), patch.object(sys, "platform", "linux"):
+            dais_config.set_autostart(True, command="dais-gui")
+            desktop_text = dais_config.get_linux_autostart_path().read_text(encoding="utf-8")
+            self.assertIn(f"Icon={png_path}", desktop_text)
+
+        gui = _load_gui_module()
+        icon = gui.get_app_icon()
+        self.assertIsNotNone(icon)
+
+    def test_uninstaller_scripts_present_and_valid(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        sh_path = root / "uninstall.sh"
+        ps1_path = root / "uninstall.ps1"
+
+        self.assertTrue(sh_path.exists())
+        self.assertTrue(ps1_path.exists())
+
+        sh_text = sh_path.read_text(encoding="utf-8")
+        self.assertIn("--keep-config", sh_text)
+        self.assertIn("autostart/dais.desktop", sh_text)
+        self.assertIn("dais.egg-info", sh_text)
+
+        ps1_text = ps1_path.read_text(encoding="utf-8")
+        self.assertIn("-KeepConfig", ps1_text)
+        self.assertIn("Software\\Microsoft\\Windows\\CurrentVersion\\Run", ps1_text)
+        self.assertIn("dais.egg-info", ps1_text)
+
+        if sys.platform == "win32":
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_root = Path(tmpdir)
+                tmp_script = tmp_root / "uninstall.ps1"
+                tmp_script.write_text(ps1_text, encoding="utf-8")
+                fake_venv = tmp_root / "venv"
+                fake_venv.mkdir()
+                (fake_venv / "marker.txt").write_text("x", encoding="utf-8")
+                fake_egg = tmp_root / "dais.egg-info"
+                fake_egg.mkdir()
+                fake_appdata = tmp_root / "appdata"
+                (fake_appdata / "dais").mkdir(parents=True)
+                (fake_appdata / "dais" / "config.json").write_text("{}", encoding="utf-8")
+
+                env = os.environ.copy()
+                env["APPDATA"] = str(fake_appdata)
+                env.pop("DAIS_CONFIG", None)
+                res = subprocess.run(
+                    [
+                        "powershell",
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                        str(tmp_script),
+                        "-VenvDir",
+                        str(fake_venv),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+                self.assertEqual(res.returncode, 0, msg=res.stderr)
+                self.assertFalse(fake_venv.exists())
+                self.assertFalse(fake_egg.exists())
+                self.assertFalse((fake_appdata / "dais").exists())
+
     def test_linux_autostart_enable_and_disable(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             with patch.dict(os.environ, {"XDG_CONFIG_HOME": tmpdir}), patch.object(
@@ -526,6 +607,16 @@ class TestDaisGui(unittest.TestCase):
             self.assertIn("Executing", win.tray_icon.tooltip)
             self.assertIn("Executing", win.status_label.text())
 
+            win._update_status("offline")
+            self.assertIn("Offline", win.tray_icon.tooltip)
+            self.assertIn("Offline", win.status_label.text())
+            self.assertFalse(win.chat_input.isEnabled())
+            self.assertFalse(win.send_btn.isEnabled())
+
+            win._update_status("standby")
+            self.assertTrue(win.chat_input.isEnabled())
+            self.assertTrue(win.send_btn.isEnabled())
+
     def test_agent_worker_executes_queued_command_and_emits_status(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir, patch.dict(
             os.environ, {"XDG_CONFIG_HOME": tmpdir}
@@ -546,10 +637,12 @@ class TestDaisGui(unittest.TestCase):
                     on_output(f"ran:{cmd}")
                 gui.agent.stop_event.set()
 
-            with patch.object(gui.agent, "process_instruction", side_effect=_fake_process):
+            with patch.object(
+                gui.agent, "check_llm_health", return_value=(True, "")
+            ), patch.object(gui.agent, "process_instruction", side_effect=_fake_process):
                 gui._agent_worker(bridge)
 
-            self.assertEqual(outputs, ["ran:hello"])
+            self.assertIn("ran:hello", outputs)
             self.assertIn("busy", statuses)
             self.assertEqual(statuses[0], "standby")
 
@@ -566,7 +659,8 @@ class TestDaisGui(unittest.TestCase):
             gui.agent.command_queue = queue.Queue()
             gui.agent.command_queue.put("q")
 
-            gui._agent_worker(bridge)
+            with patch.object(gui.agent, "check_llm_health", return_value=(True, "")):
+                gui._agent_worker(bridge)
             self.assertEqual(quit_calls, [True])
             self.assertTrue(gui.agent.stop_event.is_set())
 

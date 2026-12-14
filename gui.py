@@ -1,5 +1,6 @@
 """Cross-platform (Windows & Linux) system-tray and chat GUI for DAIS."""
 
+import ctypes
 import os
 import queue
 import signal
@@ -40,6 +41,7 @@ STATUS_META: dict[str, tuple[str, str]] = {
     "standby": ("#2ecc71", "Standby — say 'Hey Sack'"),
     "listening": ("#3498db", "Listening for command..."),
     "busy": ("#f39c12", "Executing command..."),
+    "offline": ("#e74c3c", "Offline — LLM server unreachable"),
     "stopped": ("#95a5a6", "Stopped"),
 }
 
@@ -60,6 +62,14 @@ def create_status_icon(status: str) -> QIcon:
     painter.drawEllipse(12, 12, 40, 40)
     painter.end()
     return QIcon(pixmap)
+
+
+def get_app_icon() -> QIcon:
+    """Loads the DAIS application icon from assets, falling back to the standby icon."""
+    icon_path = dais_config.get_icon_path(prefer_ico=(sys.platform == "win32"))
+    if icon_path is not None:
+        return QIcon(str(icon_path))
+    return create_status_icon("standby")
 
 
 class AgentBridge(QObject):
@@ -247,6 +257,7 @@ class DaisMainWindow(QMainWindow):
         self.bridge = bridge
         self._force_quit = False
         self._tray_notified = False
+        self._app_icon = get_app_icon()
         dais_config.ensure_config_file()
         self._config = dais_config.load_config()
 
@@ -254,6 +265,7 @@ class DaisMainWindow(QMainWindow):
         self._config["start_on_boot"] = dais_config.is_autostart_enabled()
 
         self.setWindowTitle("DAIS — Do As I Say")
+        self.setWindowIcon(self._app_icon)
         self.setMinimumSize(420, 220)
         self.resize(460, 240)
 
@@ -469,12 +481,20 @@ class DaisMainWindow(QMainWindow):
     def _update_status(self, status: str) -> None:
         color_hex, text = STATUS_META.get(status, STATUS_META["stopped"])
         icon = create_status_icon(status)
-        self.setWindowIcon(icon)
+        self.setWindowIcon(self._app_icon)
         self.tray_icon.setIcon(icon)
         self.tray_icon.setToolTip(f"DAIS: {text}")
         self.tray_status_action.setText(f"Status: {text}")
         self.status_dot.setStyleSheet(f"font-size: 18px; color: {color_hex};")
         self.status_label.setText(text)
+        is_offline = status == "offline"
+        self.chat_input.setEnabled(not is_offline)
+        self.send_btn.setEnabled(not is_offline)
+        self.chat_input.setPlaceholderText(
+            "DAIS is offline — configure or start LLM server..."
+            if is_offline
+            else "Type a command and press Enter..."
+        )
 
     def _append_chat_line(self, line: str) -> None:
         cleaned = line.strip()
@@ -534,7 +554,6 @@ def _agent_worker(bridge: AgentBridge, lan_server: object | None = None) -> None
     agent._get_stt_model()
     agent._get_vad_model()
     agent._get_playwright()
-    bridge.status_changed.emit("standby")
 
     def _emit_output(text: str) -> None:
         bridge.output_received.emit(text)
@@ -542,27 +561,11 @@ def _agent_worker(bridge: AgentBridge, lan_server: object | None = None) -> None
             lan_server.add_event(text)  # type: ignore[attr-defined]
 
     try:
-        while not agent.stop_event.is_set():
-            try:
-                cmd = agent.command_queue.get(timeout=0.2)
-            except queue.Empty:
-                continue
-
-            if cmd.lower() in ("q", "quit", "exit"):
-                agent.stop_event.set()
-                bridge.quit_requested.emit()
-                break
-
-            agent.agent_busy.set()
-            bridge.status_changed.emit("busy")
-            try:
-                agent.process_instruction(cmd, on_output=_emit_output)
-            except Exception as exc:
-                _emit_output(f"❌ Error: {exc}")
-            finally:
-                agent.agent_busy.clear()
-                if not agent.stop_event.is_set():
-                    bridge.status_changed.emit("standby")
+        agent.run_command_loop(
+            on_status=bridge.status_changed.emit,
+            on_output=_emit_output,
+            on_quit=bridge.quit_requested.emit,
+        )
     finally:
         if lan_server is not None:
             lan_server.stop()  # type: ignore[attr-defined]
@@ -571,8 +574,15 @@ def _agent_worker(bridge: AgentBridge, lan_server: object | None = None) -> None
 
 
 def main() -> None:
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("dais.assistant")
+        except (AttributeError, OSError):
+            pass
+
     app = QApplication(sys.argv)
     app.setApplicationName("DAIS")
+    app.setWindowIcon(get_app_icon())
     app.setQuitOnLastWindowClosed(False)
 
     bridge = AgentBridge()

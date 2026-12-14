@@ -396,6 +396,61 @@ class TestCrossPlatformAgent(unittest.TestCase):
         bad = agent.fetch_webpage("file:///etc/passwd")
         self.assertIn("Unsupported URL scheme", bad)
 
+    def test_run_command_loop_stays_offline_when_unreachable(self) -> None:
+        agent = _load_agent_for_platform("linux")
+        agent.stop_event.clear()
+        agent.llm_online.clear()
+        while not agent.command_queue.empty():
+            agent.command_queue.get_nowait()
+
+        statuses: list[str] = []
+        outputs: list[str] = []
+        agent.command_queue.put("open youtube")
+        agent.command_queue.put("q")
+
+        with patch.object(
+            agent, "check_llm_health", return_value=(False, "connection refused")
+        ), patch.object(agent, "process_instruction") as mock_process:
+            agent.run_command_loop(on_status=statuses.append, on_output=outputs.append)
+
+        mock_process.assert_not_called()
+        self.assertFalse(agent.llm_online.is_set())
+        self.assertEqual(set(statuses), {"offline"})
+        self.assertTrue(any("offline" in msg.lower() for msg in outputs))
+
+    def test_run_command_loop_recovers_on_health_check_request(self) -> None:
+        agent = _load_agent_for_platform("linux")
+        agent.stop_event.clear()
+        agent.llm_online.clear()
+        while not agent.command_queue.empty():
+            agent.command_queue.get_nowait()
+
+        statuses: list[str] = []
+        outputs: list[str] = []
+        health_results = iter([(False, "down"), (True, "")])
+
+        def _fake_health() -> tuple[bool, str]:
+            try:
+                return next(health_results)
+            except StopIteration:
+                return True, ""
+
+        def _fake_process(cmd: str, on_output=None) -> None:
+            if on_output:
+                on_output(f"ran:{cmd}")
+            agent.stop_event.set()
+
+        agent.command_queue.put("hello")
+        with patch.object(
+            agent, "check_llm_health", side_effect=_fake_health
+        ), patch.object(agent, "process_instruction", side_effect=_fake_process):
+            agent.run_command_loop(on_status=statuses.append, on_output=outputs.append)
+
+        self.assertTrue(agent.llm_online.is_set())
+        self.assertEqual(statuses[0], "offline")
+        self.assertIn("busy", statuses)
+        self.assertIn("ran:hello", outputs)
+
 
 if __name__ == "__main__":
     unittest.main()

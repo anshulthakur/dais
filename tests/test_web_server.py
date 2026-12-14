@@ -135,6 +135,37 @@ class TestDaisWebServer(unittest.TestCase):
         finally:
             server.stop()
 
+    def test_post_command_rejected_when_offline(self) -> None:
+        q: queue.Queue[str] = queue.Queue()
+        server = DaisWebServer(command_queue=q, host="127.0.0.1", port=0)
+        server.set_status("offline")
+        base_url = server.start()
+        try:
+            req = urllib.request.Request(
+                f"{base_url}/api/command",
+                data=json.dumps({"command": "open youtube"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=2)
+            self.assertEqual(ctx.exception.code, 503)
+            self.assertTrue(q.empty())
+        finally:
+            server.stop()
+
+    def test_favicon_served_when_icon_exists(self) -> None:
+        q: queue.Queue[str] = queue.Queue()
+        server = DaisWebServer(command_queue=q, host="127.0.0.1", port=0)
+        base_url = server.start()
+        try:
+            with urllib.request.urlopen(f"{base_url}/favicon.ico", timeout=2) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn("image/", resp.headers.get("Content-Type", ""))
+                self.assertGreater(len(resp.read()), 0)
+        finally:
+            server.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

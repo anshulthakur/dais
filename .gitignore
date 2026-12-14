@@ -40,3 +40,5 @@ EdgeAgentData/
 *.swo
 .DS_Store
 Thumbs.db
+
+config.json
