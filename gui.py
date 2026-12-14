@@ -311,6 +311,9 @@ class DaisMainWindow(QMainWindow):
         self.status_label = QLabel("Standby — say 'Hey Sack'")
         self.status_label.setStyleSheet("font-size: 14px; font-weight: 600;")
 
+        self.stop_tts_btn = QPushButton("Stop Speaking")
+        self.stop_tts_btn.clicked.connect(self._stop_speaking)
+
         self.settings_btn = QPushButton("Settings")
         self.settings_btn.clicked.connect(self._open_settings)
 
@@ -319,6 +322,7 @@ class DaisMainWindow(QMainWindow):
 
         header_row.addWidget(self.status_dot)
         header_row.addWidget(self.status_label, stretch=1)
+        header_row.addWidget(self.stop_tts_btn)
         header_row.addWidget(self.settings_btn)
         header_row.addWidget(self.maximize_btn)
         root_layout.addLayout(header_row)
@@ -412,6 +416,10 @@ class DaisMainWindow(QMainWindow):
         self.tray_tts_action.setChecked(bool(self._config.get("tts", {}).get("enabled", True)))
         self.tray_tts_action.toggled.connect(self._on_tts_toggled)
         tray_menu.addAction(self.tray_tts_action)
+
+        stop_tts_action = QAction("Stop Speaking", self)
+        stop_tts_action.triggered.connect(self._stop_speaking)
+        tray_menu.addAction(stop_tts_action)
         tray_menu.addSeparator()
 
         quit_action = QAction("Quit DAIS", self)
@@ -482,6 +490,10 @@ class DaisMainWindow(QMainWindow):
             self.tray_minimize_action.setChecked(checked)
         self._config["minimize_on_close"] = checked
         dais_config.save_config(self._config)
+
+    def _stop_speaking(self) -> None:
+        agent.stop_speaking()
+        self._append_chat_line("🔇 Stopped speaking.")
 
     def _on_tts_toggled(self, checked: bool) -> None:
         agent.set_tts_enabled(checked)
@@ -579,6 +591,7 @@ class DaisMainWindow(QMainWindow):
             return
 
         agent.stop_event.set()
+        agent.stop_speaking()
         self.tray_icon.hide()
         super().closeEvent(event)
         QApplication.quit()
@@ -586,6 +599,7 @@ class DaisMainWindow(QMainWindow):
     def quit_application(self) -> None:
         self._force_quit = True
         agent.stop_event.set()
+        agent.stop_speaking()
         agent.logger.info("Shutting down DAIS GUI.")
         self.tray_icon.hide()
         self.close()

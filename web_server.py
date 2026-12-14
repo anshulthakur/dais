@@ -167,6 +167,7 @@ WEB_UI_HTML = """<!DOCTYPE html>
         <span id="dot" class="dot"></span>
         <span id="statusText">standby</span>
       </div>
+      <button id="stopTtsBtn" class="btn-secondary" type="button">Stop Speaking</button>
       <button id="settingsBtn" class="btn-secondary" type="button">Settings</button>
     </div>
   </header>
@@ -223,6 +224,7 @@ WEB_UI_HTML = """<!DOCTYPE html>
     const statusTextEl = document.getElementById("statusText");
     const formEl = document.getElementById("cmdForm");
     const inputEl = document.getElementById("cmdInput");
+    const stopTtsBtn = document.getElementById("stopTtsBtn");
     const settingsBtn = document.getElementById("settingsBtn");
     const settingsPanel = document.getElementById("settingsPanel");
     const saveSettingsBtn = document.getElementById("saveSettingsBtn");
@@ -265,6 +267,11 @@ WEB_UI_HTML = """<!DOCTYPE html>
       document.getElementById("cfg_web_token").value = cfg.web_server?.auth_token || "";
       document.getElementById("cfg_log_level").value = (cfg.logging?.level || "INFO").toUpperCase();
     }
+
+    stopTtsBtn.addEventListener("click", async () => {
+      await fetch("/api/stop_tts", { method: "POST", headers: authHeaders() });
+      poll();
+    });
 
     settingsBtn.addEventListener("click", () => {
       const opening = !settingsPanel.classList.contains("open");
@@ -382,6 +389,7 @@ class DaisWebServer:
         auth_token: str = "",
         on_config_saved: Callable[[dict[str, Any]], None] | None = None,
         voices_provider: Callable[[], list[tuple[str, str]]] | None = None,
+        on_stop_tts: Callable[[], str] | None = None,
     ) -> None:
         self.command_queue = command_queue
         self.host = host
@@ -389,6 +397,7 @@ class DaisWebServer:
         self.auth_token = auth_token.strip()
         self.on_config_saved = on_config_saved
         self.voices_provider = voices_provider
+        self.on_stop_tts = on_stop_tts
         self._lock = threading.Lock()
         self._status = "standby"
         self._next_id = 1
@@ -511,12 +520,22 @@ class DaisWebServer:
 
             def do_POST(self) -> None:  # noqa: N802
                 parsed = urllib.parse.urlparse(self.path)
-                if parsed.path not in ("/api/command", "/api/config"):
+                if parsed.path not in ("/api/command", "/api/config", "/api/stop_tts"):
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
                     return
 
                 if not server_ref._is_authorized(self):
                     self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
+                    return
+
+                if parsed.path == "/api/stop_tts":
+                    msg = (
+                        server_ref.on_stop_tts()
+                        if server_ref.on_stop_tts is not None
+                        else "Stopped speaking."
+                    )
+                    server_ref.add_event(f"🔇 [Web] {msg}")
+                    self._send_json(HTTPStatus.OK, {"ok": True, "message": msg})
                     return
 
                 try:

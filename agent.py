@@ -98,6 +98,8 @@ _pw: Playwright | None = None
 _tts_engine: Any = None
 _piper_voice: Any = None
 _tts_lock = threading.Lock()
+_tts_stop_event = threading.Event()
+_tts_thread: threading.Thread | None = None
 
 # Catch "Hey Sack" and common phonetic STT variants ("hey sac", "hey zach", "hey sag")
 WAKE_PATTERN = re.compile(_config["voice"]["wake_pattern"], re.IGNORECASE)
@@ -216,21 +218,39 @@ def _speak_with_piper(text: str) -> bool:
         return False
     audio = np.concatenate(chunks) * volume
     sd.play(audio, samplerate=sample_rate)
+    duration = len(audio) / float(sample_rate)
+    deadline = time.monotonic() + duration
+    while time.monotonic() < deadline:
+        if _tts_stop_event.is_set() or stop_event.is_set():
+            sd.stop()
+            return True
+        time.sleep(0.05)
     sd.wait()
     return True
 
 
-def speak(text: str) -> None:
-    """Speaks cleaned text aloud using Piper (when configured) or pyttsx3 fallback."""
-    if not _config["tts"]["enabled"]:
-        return
-    cleaned = clean_text_for_tts(text)
-    if not cleaned:
-        return
+def stop_speaking() -> str:
+    """Immediately stops any active TTS playback (Piper or pyttsx3)."""
+    _tts_stop_event.set()
+    if sd is not None:
+        try:
+            sd.stop()
+        except Exception:
+            pass
+    if _tts_engine is not None:
+        try:
+            _tts_engine.stop()
+        except Exception:
+            pass
+    return "Stopped speaking."
 
+
+def _speak_sync(cleaned: str) -> None:
     engine_pref = str(_config["tts"].get("engine", "auto")).strip().lower()
     try:
         with _tts_lock:
+            if _tts_stop_event.is_set() or stop_event.is_set():
+                return
             if engine_pref in ("auto", "piper"):
                 try:
                     if _speak_with_piper(cleaned):
@@ -241,11 +261,33 @@ def speak(text: str) -> None:
                     return
 
             engine = _get_tts_engine()
+            if _tts_stop_event.is_set() or stop_event.is_set():
+                return
             engine.say(cleaned)
             engine.runAndWait()
     except Exception:
         # Gracefully ignore TTS backend errors (e.g., missing espeak-ng on Linux)
         pass
+
+
+def speak(text: str, blocking: bool = False) -> None:
+    """Speaks cleaned text aloud asynchronously (or synchronously when blocking=True)."""
+    global _tts_thread
+    if not _config["tts"]["enabled"]:
+        return
+    cleaned = clean_text_for_tts(text)
+    if not cleaned:
+        return
+
+    stop_speaking()
+    _tts_stop_event.clear()
+
+    if blocking:
+        _speak_sync(cleaned)
+        return
+
+    _tts_thread = threading.Thread(target=_speak_sync, args=(cleaned,), daemon=True)
+    _tts_thread.start()
 
 
 def list_tts_voices() -> list[tuple[str, str]]:
@@ -709,6 +751,7 @@ AVAILABLE_TOOLS = {
     "web_search": web_search,
     "fetch_webpage": fetch_webpage,
     "set_tts_enabled": set_tts_enabled,
+    "stop_speaking": stop_speaking,
 }
 
 # --- VOICE RECORDING & TRANSCRIPTION ---
@@ -852,6 +895,14 @@ TOOLS_SCHEMA: list[ChatCompletionToolParam] = [
                 },
                 "required": ["enabled"],
             },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "stop_speaking",
+            "description": "Immediately stops any ongoing TTS speech output.",
+            "parameters": {"type": "object", "properties": {}},
         },
     },
 ]
@@ -1039,6 +1090,7 @@ def voice_listener_worker(
 
             command = transcript[match.end():].strip()
             if command:
+                stop_speaking()
                 play_chime()
                 emit(f"\n🗣️ [Voice] {command}")
                 if on_voice_command is not None:
@@ -1047,6 +1099,7 @@ def voice_listener_worker(
                 continue
 
             # Two-step: user said "Hey Sack" and paused
+            stop_speaking()
             play_chime()
             notify_status("listening")
             emit("\n👂 Listening for your command...")
@@ -1093,6 +1146,7 @@ def start_web_server() -> web_server.DaisWebServer | None:
         auth_token=ws_cfg["auth_token"],
         on_config_saved=lambda _cfg: reload_config(),
         voices_provider=list_tts_voices,
+        on_stop_tts=stop_speaking,
     )
     server.start()
     logger.info("LAN web server listening at %s", server.lan_url)
@@ -1240,6 +1294,7 @@ def run_cli() -> None:
         stop_event.set()
     finally:
         print("Shutting down agent...")
+        stop_speaking()
         if lan_server is not None:
             lan_server.stop()
         if _pw is not None:

@@ -340,13 +340,34 @@ class TestCrossPlatformAgent(unittest.TestCase):
         agent._config["tts"]["engine"] = "auto"
 
         with patch.object(agent, "_speak_with_piper", return_value=True) as mock_piper:
-            agent.speak("**Hello** world")
+            agent.speak("**Hello** world", blocking=True)
             mock_piper.assert_called_once_with("Hello world")
             engine.say.assert_not_called()
 
         with patch.object(agent, "_speak_with_piper", return_value=False):
-            agent.speak("**Fallback** text")
+            agent.speak("**Fallback** text", blocking=True)
             engine.say.assert_called_once_with("Fallback text")
+
+    def test_stop_speaking_stops_audio_and_pyttsx3(self) -> None:
+        agent = _load_agent_for_platform("linux")
+        engine = MagicMock()
+        agent._tts_engine = engine
+        agent.sd.stop = MagicMock()
+
+        res = agent.stop_speaking()
+        self.assertEqual(res, "Stopped speaking.")
+        self.assertTrue(agent._tts_stop_event.is_set())
+        agent.sd.stop.assert_called_once()
+        engine.stop.assert_called_once()
+
+    def test_speak_non_blocking_returns_immediately_for_voice_listener(self) -> None:
+        agent = _load_agent_for_platform("linux")
+        agent._config["tts"]["enabled"] = True
+        with patch.object(agent, "_speak_sync") as mock_sync:
+            agent.speak("Long response text")
+            if agent._tts_thread is not None:
+                agent._tts_thread.join(timeout=1.0)
+        mock_sync.assert_called_once_with("Long response text")
 
     def test_speak_respects_enabled_flag_and_handles_errors(self) -> None:
         agent = _load_agent_for_platform("linux")

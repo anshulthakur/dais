@@ -135,6 +135,30 @@ class TestDaisWebServer(unittest.TestCase):
         finally:
             server.stop()
 
+    def test_post_stop_tts_endpoint(self) -> None:
+        q: queue.Queue[str] = queue.Queue()
+        called: list[bool] = []
+
+        def _stop() -> str:
+            called.append(True)
+            return "Stopped speaking."
+
+        server = DaisWebServer(
+            command_queue=q,
+            host="127.0.0.1",
+            port=0,
+            on_stop_tts=_stop,
+        )
+        base_url = server.start()
+        try:
+            req = urllib.request.Request(f"{base_url}/api/stop_tts", data=b"", method="POST")
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(data["ok"])
+            self.assertEqual(called, [True])
+        finally:
+            server.stop()
+
     def test_post_command_rejected_when_offline(self) -> None:
         q: queue.Queue[str] = queue.Queue()
         server = DaisWebServer(command_queue=q, host="127.0.0.1", port=0)
