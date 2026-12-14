@@ -58,6 +58,25 @@ def _build_pyside6_stubs() -> dict[str, types.ModuleType]:
             self._text = ""
             self._checked = False
             self._enabled = True
+            self._width = 460
+            self._height = 240
+            self._stylesheet = ""
+
+        def setStyleSheet(self, css: str) -> None:
+            self._stylesheet = css
+
+        def styleSheet(self) -> str:
+            return self._stylesheet
+
+        def resize(self, width: int, height: int) -> None:
+            self._width = width
+            self._height = height
+
+        def width(self) -> int:
+            return self._width
+
+        def height(self) -> int:
+            return self._height
 
         def setEnabled(self, val: bool) -> None:
             self._enabled = val
@@ -111,6 +130,9 @@ def _build_pyside6_stubs() -> dict[str, types.ModuleType]:
             pass
 
         def changeEvent(self, _event) -> None:
+            pass
+
+        def resizeEvent(self, _event) -> None:
             pass
 
         def close(self) -> None:
@@ -244,6 +266,7 @@ def _build_pyside6_stubs() -> dict[str, types.ModuleType]:
 
     qt_gui.QAction = _QAction
     qt_gui.QCloseEvent = object
+    qt_gui.QResizeEvent = object
     qt_gui.QColor = MagicMock()
     qt_gui.QIcon = MagicMock(return_value=MagicMock())
     qt_gui.QPainter = MagicMock()
@@ -416,6 +439,13 @@ class TestDaisConfigAndAutostart(unittest.TestCase):
         icon = gui.get_app_icon()
         self.assertIsNotNone(icon)
 
+    def test_get_ui_font_pt_presets(self) -> None:
+        self.assertEqual(dais_config.get_ui_font_pt({"ui": {"font_size": "small"}}), 10)
+        self.assertEqual(dais_config.get_ui_font_pt({"ui": {"font_size": "medium"}}), 12)
+        self.assertEqual(dais_config.get_ui_font_pt({"ui": {"font_size": "large"}}), 15)
+        self.assertEqual(dais_config.get_ui_font_pt({"ui": {"font_size": "extra_large"}}), 18)
+        self.assertEqual(dais_config.get_ui_font_pt({"ui": {"font_size": "unknown"}}), 12)
+
     def test_uninstaller_scripts_present_and_valid(self) -> None:
         root = Path(__file__).resolve().parent.parent
         sh_path = root / "uninstall.sh"
@@ -531,6 +561,21 @@ class TestDaisGui(unittest.TestCase):
             win._sync_chat_visibility()
             self.assertTrue(win.chat_container.isVisible())
             self.assertFalse(win.compact_hint.isVisible())
+
+            win.showNormal()
+            win.resize(460, 240)
+            win._sync_chat_visibility()
+            self.assertFalse(win.chat_container.isVisible())
+
+            win.resize(500, gui.CHAT_EXPAND_MIN_HEIGHT)
+            win.resizeEvent(MagicMock())
+            self.assertTrue(win.chat_container.isVisible())
+            self.assertFalse(win.compact_hint.isVisible())
+
+            win._toggle_maximize()
+            self.assertLess(win.height(), gui.CHAT_EXPAND_MIN_HEIGHT)
+            win._sync_chat_visibility()
+            self.assertFalse(win.chat_container.isVisible())
 
     def test_close_event_minimizes_to_tray_when_enabled(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir, patch.dict(
@@ -674,6 +719,7 @@ class TestDaisGui(unittest.TestCase):
                 dlg.tts_enabled.setChecked(False)
                 dlg.edge_port.setValue(9555)
                 dlg.log_level.setCurrentText("DEBUG")
+                dlg.font_size.setCurrentIndex(3)
 
                 with patch.object(gui.agent, "reload_config") as mock_reload:
                     dlg._save_and_accept()
@@ -685,6 +731,25 @@ class TestDaisGui(unittest.TestCase):
                 self.assertFalse(saved["tts"]["enabled"])
                 self.assertEqual(saved["browser"]["debug_port"], 9555)
                 self.assertEqual(saved["logging"]["level"], "DEBUG")
+                self.assertEqual(saved["ui"]["font_size"], "extra_large")
+
+    def test_font_size_applied_to_window_and_chat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir, patch.dict(
+            os.environ, {"XDG_CONFIG_HOME": tmpdir}
+        ):
+            gui = _load_gui_module()
+            win = gui.DaisMainWindow(gui.AgentBridge())
+
+            win._config["ui"] = {"font_size": "extra_large"}
+            win._apply_font_size()
+            self.assertIn("18pt", win.styleSheet())
+            self.assertIn("18pt", win.chat_log.styleSheet())
+            self.assertIn("18pt", win.chat_input.styleSheet())
+
+            win._config["ui"] = {"font_size": "small"}
+            win._apply_font_size()
+            self.assertIn("10pt", win.styleSheet())
+            self.assertIn("10pt", win.chat_log.styleSheet())
 
     def test_logging_setup_and_level_change(self) -> None:
         logger = logging.getLogger("dais")

@@ -56,6 +56,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "logging": {
         "level": "INFO",
     },
+    "ui": {
+        "font_size": "medium",
+    },
     "whisper": {
         "model": "small.en",
         "device": "cpu",
@@ -81,6 +84,21 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "continue_threshold": 0.35,
     },
 }
+
+
+FONT_SIZE_PT: dict[str, int] = {
+    "small": 10,
+    "medium": 12,
+    "large": 15,
+    "extra_large": 18,
+}
+
+
+def get_ui_font_pt(config: dict[str, Any] | None = None) -> int:
+    """Returns the configured UI font size in points (small/medium/large/extra_large)."""
+    cfg = config if config is not None else load_config()
+    size_name = str(cfg.get("ui", {}).get("font_size", "medium")).strip().lower()
+    return FONT_SIZE_PT.get(size_name, FONT_SIZE_PT["medium"])
 
 
 def _deep_merge(base: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:

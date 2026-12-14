@@ -8,7 +8,7 @@ import sys
 import threading
 
 from PySide6.QtCore import QEvent, QObject, QTimer, Qt, Signal
-from PySide6.QtGui import QAction, QCloseEvent, QColor, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QAction, QCloseEvent, QColor, QIcon, QPainter, QPixmap, QResizeEvent
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -36,6 +36,15 @@ from PySide6.QtWidgets import (
 import agent
 import dais_config
 import dais_logging
+
+CHAT_EXPAND_MIN_HEIGHT = 320
+
+FONT_SIZE_OPTIONS: list[tuple[str, str]] = [
+    ("Small", "small"),
+    ("Medium", "medium"),
+    ("Large", "large"),
+    ("Extra Large", "extra_large"),
+]
 
 STATUS_META: dict[str, tuple[str, str]] = {
     "standby": ("#2ecc71", "Standby — say 'Hey Sack'"),
@@ -184,6 +193,13 @@ class SettingsDialog(QDialog):
         self.log_level = QComboBox()
         self.log_level.addItems(list(dais_logging.VALID_LOG_LEVELS))
         self.log_level.setCurrentText(str(self._config["logging"]["level"]).upper())
+        self.font_size = QComboBox()
+        for label, key in FONT_SIZE_OPTIONS:
+            self.font_size.addItem(label, key)
+        current_font_size = str(self._config.get("ui", {}).get("font_size", "medium")).lower()
+        font_idx = self.font_size.findData(current_font_size)
+        if font_idx >= 0:
+            self.font_size.setCurrentIndex(font_idx)
         net_form.addRow("Edge Executable:", self.edge_exe)
         net_form.addRow("Edge User Data Dir:", self.edge_user_data)
         net_form.addRow("Edge CDP Port:", self.edge_port)
@@ -191,6 +207,7 @@ class SettingsDialog(QDialog):
         net_form.addRow("Web Server Port (restart):", self.web_port)
         net_form.addRow("Web Auth Token:", self.web_token)
         net_form.addRow("Log Level:", self.log_level)
+        net_form.addRow("Font Size:", self.font_size)
         tabs.addTab(net_tab, "Browser & LAN")
 
         buttons = QDialogButtonBox(
@@ -239,6 +256,9 @@ class SettingsDialog(QDialog):
             "logging": {
                 "level": self.log_level.currentText(),
             },
+            "ui": {
+                "font_size": str(self.font_size.currentData() or "medium"),
+            },
         }
         return dais_config._deep_merge(dais_config.load_config(), updates)
 
@@ -272,7 +292,9 @@ class DaisMainWindow(QMainWindow):
         self._build_ui()
         self._build_tray()
         self._connect_signals()
+        self._current_status = "standby"
         self._update_status("standby")
+        self._apply_font_size()
         self._sync_chat_visibility()
 
     def _build_ui(self) -> None:
@@ -320,9 +342,9 @@ class DaisMainWindow(QMainWindow):
         settings_layout.addWidget(self.start_on_boot_cb)
         root_layout.addWidget(settings_frame)
 
-        # --- Compact Hint (visible when not maximized) ---
+        # --- Compact Hint (visible when compact) ---
         self.compact_hint = QLabel(
-            "Maximize this window to open the chat interface, or say 'Hey Sack' anytime."
+            "Resize this window taller or maximize to open chat, or say 'Hey Sack' anytime."
         )
         self.compact_hint.setWordWrap(True)
         self.compact_hint.setStyleSheet("color: #7f8c8d; font-size: 12px;")
@@ -410,14 +432,18 @@ class DaisMainWindow(QMainWindow):
         self.bridge.quit_requested.connect(self.quit_application)
 
     def _sync_chat_visibility(self) -> None:
-        is_max = self.isMaximized()
-        self.chat_container.setVisible(is_max)
-        self.compact_hint.setVisible(not is_max)
-        self.maximize_btn.setText("Compact View" if is_max else "Open Chat (Maximize)")
+        show_chat = self.isMaximized() or self.height() >= CHAT_EXPAND_MIN_HEIGHT
+        self.chat_container.setVisible(show_chat)
+        self.compact_hint.setVisible(not show_chat)
+        self.maximize_btn.setText("Compact View" if show_chat else "Open Chat (Maximize)")
 
     def _toggle_maximize(self) -> None:
         if self.isMaximized():
             self.showNormal()
+            if self.height() >= CHAT_EXPAND_MIN_HEIGHT:
+                self.resize(460, 240)
+        elif self.height() >= CHAT_EXPAND_MIN_HEIGHT:
+            self.resize(460, 240)
         else:
             self.showMaximized()
 
@@ -428,6 +454,7 @@ class DaisMainWindow(QMainWindow):
             self.tray_tts_action.blockSignals(True)
             self.tray_tts_action.setChecked(bool(self._config.get("tts", {}).get("enabled", True)))
             self.tray_tts_action.blockSignals(False)
+            self._apply_font_size()
             self._append_chat_line("⚙️ Settings saved & applied.")
 
     def _restore_window(self) -> None:
@@ -478,14 +505,26 @@ class DaisMainWindow(QMainWindow):
             self.start_on_boot_cb.setChecked(not checked)
             self.start_on_boot_cb.blockSignals(False)
 
+    def _apply_font_size(self) -> None:
+        base_pt = dais_config.get_ui_font_pt(self._config)
+        color_hex, _ = STATUS_META.get(getattr(self, "_current_status", "standby"), STATUS_META["stopped"])
+        self.setStyleSheet(f"QWidget {{ font-size: {base_pt}pt; }}")
+        self.status_dot.setStyleSheet(f"font-size: {base_pt + 6}pt; color: {color_hex};")
+        self.status_label.setStyleSheet(f"font-size: {base_pt + 2}pt; font-weight: 600;")
+        self.compact_hint.setStyleSheet(f"color: #7f8c8d; font-size: {max(8, base_pt - 1)}pt;")
+        self.chat_log.setStyleSheet(f"font-size: {base_pt}pt;")
+        self.chat_input.setStyleSheet(f"font-size: {base_pt}pt;")
+
     def _update_status(self, status: str) -> None:
+        self._current_status = status
         color_hex, text = STATUS_META.get(status, STATUS_META["stopped"])
         icon = create_status_icon(status)
         self.setWindowIcon(self._app_icon)
         self.tray_icon.setIcon(icon)
         self.tray_icon.setToolTip(f"DAIS: {text}")
         self.tray_status_action.setText(f"Status: {text}")
-        self.status_dot.setStyleSheet(f"font-size: 18px; color: {color_hex};")
+        base_pt = dais_config.get_ui_font_pt(self._config)
+        self.status_dot.setStyleSheet(f"font-size: {base_pt + 6}pt; color: {color_hex};")
         self.status_label.setText(text)
         is_offline = status == "offline"
         self.chat_input.setEnabled(not is_offline)
@@ -511,6 +550,10 @@ class DaisMainWindow(QMainWindow):
             return
         self._append_chat_line(f"🧑 [You] {cmd}")
         agent.command_queue.put(cmd)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._sync_chat_visibility()
 
     def changeEvent(self, event: QEvent) -> None:
         super().changeEvent(event)
