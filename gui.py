@@ -1,6 +1,7 @@
 """Cross-platform (Windows & Linux) system-tray and chat GUI for DAIS."""
 
 import ctypes
+import logging
 import os
 import queue
 import signal
@@ -260,7 +261,7 @@ class SettingsDialog(QDialog):
                 "font_size": str(self.font_size.currentData() or "medium"),
             },
         }
-        return dais_config._deep_merge(dais_config.load_config(), updates)
+        return dais_config.merge_config(dais_config.load_config(), updates)
 
     def _save_and_accept(self) -> None:
         updated = self.build_updated_config()
@@ -606,6 +607,31 @@ class DaisMainWindow(QMainWindow):
         QApplication.quit()
 
 
+def _start_lan_server(bridge: AgentBridge, hint_label: QLabel) -> object | None:
+    """Starts the LAN web server, degrading gracefully when the port is unavailable."""
+    try:
+        return agent.start_web_server()
+    except OSError as exc:
+        message = f"⚠️ LAN web server disabled (could not bind: {exc})."
+        bridge.output_received.emit(message)
+        hint_label.setText(message)
+        return None
+
+
+def _flush_before_exit() -> None:
+    """Flushes stdio and logging handlers; os._exit() skips interpreter cleanup."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except (ValueError, OSError):
+            pass  # stream already closed
+    for handler in logging.getLogger().handlers:
+        try:
+            handler.flush()
+        except (ValueError, OSError):
+            pass
+
+
 def _agent_worker(bridge: AgentBridge, lan_server: object | None = None) -> None:
     """Dedicated single thread for Playwright + LLM tool execution."""
     agent._get_stt_model()
@@ -644,7 +670,7 @@ def main() -> None:
 
     bridge = AgentBridge()
     window = DaisMainWindow(bridge)
-    lan_server = agent.start_web_server()
+    lan_server = _start_lan_server(bridge, window.compact_hint)
     if lan_server is not None:
         bridge.status_changed.connect(lan_server.set_status)
         bridge.voice_command_received.connect(
@@ -687,6 +713,7 @@ def main() -> None:
     agent.stop_event.set()
     if lan_server is not None:
         lan_server.stop()
+    _flush_before_exit()
     os._exit(exit_code)
 
 

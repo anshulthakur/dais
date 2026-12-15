@@ -2,10 +2,18 @@
 
 import copy
 import json
+import logging
 import os
+import re
 import sys
+import threading
 from pathlib import Path
 from typing import Any
+
+# Logs through the app's shared 'dais' logger (configured by dais_logging) so
+# config warnings reach the console, system log, and log file like everything
+# else; before setup_logging() runs they fall back to stderr via lastResort.
+logger = logging.getLogger("dais")
 
 APP_NAME = "DAIS"
 WIN_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -45,6 +53,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "timeout": 10.0,
         "max_search_results": 5,
         "max_fetch_chars": 4000,
+        "max_fetch_bytes": 5 * 1024 * 1024,
+        "allow_private_networks": False,
         "user_agent": "Mozilla/5.0 (compatible; DAIS/0.1)",
     },
     "web_server": {
@@ -112,6 +122,169 @@ def _deep_merge(base: dict[str, Any], overrides: dict[str, Any]) -> dict[str, An
     return result
 
 
+_NUMBER = (int, float)
+
+# Declarative validation schema for user-supplied config updates (web
+# POST /api/config, GUI settings dialog): section -> key -> constraints.
+# "type" accepts a single type or a tuple; constraints: min/max (inclusive),
+# enum (allowed values), port (1-65535), regex (must compile).
+CONFIG_SCHEMA: dict[str, dict[str, dict[str, Any]]] = {
+    "llm": {
+        "base_url": {"type": str},
+        "api_key": {"type": str},
+        "model": {"type": str},
+        "timeout": {"type": _NUMBER, "min": 0.1},
+        "health_check_timeout": {"type": _NUMBER, "min": 0.1},
+        "reasoning_effort": {"type": str},
+        "max_tool_steps": {"type": int, "min": 1},
+        "system_prompt": {"type": str},
+    },
+    "tts": {
+        "enabled": {"type": bool},
+        "engine": {"type": str},
+        "piper_model": {"type": str},
+        "rate": {"type": int, "min": 50, "max": 500},
+        "volume": {"type": _NUMBER, "min": 0.0, "max": 1.0},
+        "voice_id": {"type": str},
+    },
+    "web": {
+        "timeout": {"type": _NUMBER, "min": 0.1},
+        "max_search_results": {"type": int, "min": 1},
+        "max_fetch_chars": {"type": int, "min": 1},
+        "max_fetch_bytes": {"type": int, "min": 1024},
+        "allow_private_networks": {"type": bool},
+        "user_agent": {"type": str},
+    },
+    "web_server": {
+        "enabled": {"type": bool},
+        "host": {"type": str},
+        "port": {"type": int, "port": True},
+        "auth_token": {"type": str},
+    },
+    "logging": {
+        "level": {"type": str, "enum": ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")},
+    },
+    "ui": {
+        "font_size": {"type": str, "enum": tuple(FONT_SIZE_PT)},
+    },
+    "whisper": {
+        "model": {"type": str},
+        "device": {"type": str},
+        "compute_type": {"type": str},
+        "local_files_only": {"type": bool},
+        "beam_size": {"type": int, "min": 1},
+        "initial_prompt": {"type": str},
+    },
+    "browser": {
+        "executable": {"type": str},
+        "user_data_dir": {"type": str},
+        "profile_dir": {"type": str},
+        "debug_port": {"type": int, "port": True},
+    },
+    "voice": {
+        "wake_pattern": {"type": str, "regex": True},
+        "sample_rate": {"type": int, "min": 8000, "max": 96000},
+        "silence_timeout": {"type": _NUMBER, "min": 0.1},
+        "follow_up_silence_timeout": {"type": _NUMBER, "min": 0.1},
+        "follow_up_wait_timeout": {"type": _NUMBER, "min": 0.0},
+        "max_seconds": {"type": _NUMBER, "min": 1.0},
+        "start_threshold": {"type": _NUMBER, "min": 0.0, "max": 1.0},
+        "continue_threshold": {"type": _NUMBER, "min": 0.0, "max": 1.0},
+    },
+}
+
+_TOP_LEVEL_KEYS: dict[str, type] = {"minimize_on_close": bool, "start_on_boot": bool}
+
+
+def validate_config(config: dict[str, Any]) -> list[str]:
+    """Returns human-readable errors for schema violations (empty list = valid).
+
+    Only checks keys that are present; missing keys fall back to defaults via
+    the deep merge. Unknown sections/keys are rejected so typos can't silently
+    accumulate in the persisted config.
+    """
+    errors: list[str] = []
+    for key, expected in _TOP_LEVEL_KEYS.items():
+        if key in config and not isinstance(config[key], expected):
+            errors.append(f"{key}: must be a boolean")
+    for extra in sorted(set(config) - set(_TOP_LEVEL_KEYS) - set(CONFIG_SCHEMA)):
+        errors.append(f"unknown config key '{extra}'")
+    for section, keys in CONFIG_SCHEMA.items():
+        section_value = config.get(section)
+        if section_value is None:
+            continue
+        if not isinstance(section_value, dict):
+            errors.append(f"{section}: must be an object")
+            continue
+        for extra in sorted(set(section_value) - set(keys)):
+            errors.append(f"unknown config key '{section}.{extra}'")
+        for key, rules in keys.items():
+            if key not in section_value:
+                continue
+            value = section_value[key]
+            path = f"{section}.{key}"
+            expected_type = rules["type"]
+            if expected_type is bool:
+                type_ok = isinstance(value, bool)
+            else:
+                types_ = expected_type if isinstance(expected_type, tuple) else (expected_type,)
+                # bool is a subclass of int; never accept it for numeric fields
+                type_ok = isinstance(value, types_) and not isinstance(value, bool)
+            if not type_ok:
+                errors.append(f"{path}: invalid type (got {type(value).__name__})")
+                continue
+            if "min" in rules and value < rules["min"]:
+                errors.append(f"{path}: must be >= {rules['min']}")
+            if "max" in rules and value > rules["max"]:
+                errors.append(f"{path}: must be <= {rules['max']}")
+            if rules.get("port") and not 1 <= value <= 65535:
+                errors.append(f"{path}: must be a port number (1-65535)")
+            if "enum" in rules and value not in rules["enum"]:
+                errors.append(f"{path}: must be one of {', '.join(map(str, rules['enum']))}")
+            if rules.get("regex"):
+                try:
+                    re.compile(value)
+                except re.error as exc:
+                    errors.append(f"{path}: invalid regular expression ({exc})")
+    return errors
+
+
+def merge_config(base: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:
+    """Public deep-merge helper: returns base with overrides applied recursively."""
+    return _deep_merge(base, overrides)
+
+
+def sanitize_config(config: dict[str, Any]) -> dict[str, Any]:
+    """Returns a complete config where every schema key holds a valid value.
+
+    Starts from the defaults and copies over only schema-valid entries, so a
+    hand-edited or previously corrupted config file degrades gracefully
+    instead of bricking the app at import time.
+    """
+    cleaned = copy.deepcopy(DEFAULT_CONFIG)
+    for key, expected in _TOP_LEVEL_KEYS.items():
+        if isinstance(config.get(key), expected):
+            cleaned[key] = config[key]
+    for section, keys in CONFIG_SCHEMA.items():
+        section_value = config.get(section)
+        if not isinstance(section_value, dict):
+            continue  # keep the whole default section
+        for key, value in section_value.items():
+            if key in keys and not validate_config({section: {key: value}}):
+                cleaned[section][key] = value
+    return cleaned
+
+
+def safe_wake_pattern(pattern: Any, logger: Any = None) -> re.Pattern[str]:
+    """Compiles a wake pattern, falling back to the default on invalid input."""
+    try:
+        return re.compile(pattern, re.IGNORECASE)
+    except (re.error, TypeError) as exc:
+        if logger is not None:
+            logger.warning("Invalid voice.wake_pattern %r (%s); using default.", pattern, exc)
+        return re.compile(DEFAULT_WAKE_PATTERN, re.IGNORECASE)
+
+
 def get_config_dir() -> Path:
     """Returns the per-user configuration directory for DAIS."""
     if sys.platform == "win32":
@@ -168,17 +341,29 @@ def load_config() -> dict[str, Any]:
         try:
             loaded = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
-                config = _deep_merge(config, loaded)
-        except (OSError, json.JSONDecodeError):
-            pass
+                # Repair invalid/unknown file entries against the defaults so a
+                # hand-edited or corrupted config degrades gracefully instead of
+                # bricking import.
+                config = sanitize_config(loaded)
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("Config file %s is unreadable (%s); using defaults.", path, exc)
     return _apply_env_overrides(config)
 
 
+# Serializes in-process config writers (GUI, agent, and web-server threads);
+# os.replace makes the write atomic so readers never observe a torn file.
+_CONFIG_LOCK = threading.Lock()
+
+
 def save_config(config: dict[str, Any]) -> None:
-    """Persists settings to the user's config file."""
+    """Persists settings to the user's config file (atomic write under a lock)."""
     path = get_config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(config, indent=2), encoding="utf-8")
+    payload = json.dumps(config, indent=2)
+    with _CONFIG_LOCK:
+        tmp_path = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp_path.write_text(payload, encoding="utf-8")
+        os.replace(tmp_path, path)
 
 
 def ensure_config_file() -> Path:

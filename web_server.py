@@ -1,5 +1,6 @@
 """Lightweight LAN web server for remote access to DAIS from any device on the network."""
 
+import copy
 import json
 import queue
 import socket
@@ -378,6 +379,33 @@ def get_lan_ip() -> str:
         return "127.0.0.1"
 
 
+MASKED_SECRET = "****"
+MAX_REQUEST_BODY_BYTES = 1024 * 1024  # 1 MiB cap on POST request bodies
+
+# Config fields treated as secrets: never sent in plaintext over HTTP.
+_SECRET_FIELDS = (("llm", "api_key"), ("web_server", "auth_token"))
+
+
+def _mask_secrets(config: dict[str, Any]) -> dict[str, Any]:
+    """Returns a copy of the config with secret fields replaced by a mask sentinel."""
+    masked = copy.deepcopy(config)
+    for section, key in _SECRET_FIELDS:
+        section_cfg = masked.get(section)
+        if isinstance(section_cfg, dict) and section_cfg.get(key):
+            section_cfg[key] = MASKED_SECRET
+    return masked
+
+
+def _restore_masked_secrets(updated: dict[str, Any], current: dict[str, Any]) -> None:
+    """Keeps stored secrets when a client submits the mask sentinel (unchanged field)."""
+    for section, key in _SECRET_FIELDS:
+        section_updated = updated.get(section)
+        if isinstance(section_updated, dict) and section_updated.get(key) == MASKED_SECRET:
+            section_current = current.get(section)
+            stored = section_current.get(key, "") if isinstance(section_current, dict) else ""
+            section_updated[key] = stored
+
+
 class DaisWebServer:
     """Thread-safe HTTP server exposing DAIS status, chat log, and command submission on LAN."""
 
@@ -494,7 +522,7 @@ class DaisWebServer:
                         {"status": server_ref.get_status(), "lan_url": server_ref.lan_url},
                     )
                 elif parsed.path == "/api/config":
-                    self._send_json(HTTPStatus.OK, dais_config.load_config())
+                    self._send_json(HTTPStatus.OK, _mask_secrets(dais_config.load_config()))
                 elif parsed.path == "/api/voices":
                     voices = (
                         [{"id": vid, "name": vname} for vid, vname in server_ref.voices_provider()]
@@ -540,6 +568,23 @@ class DaisWebServer:
 
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length"})
+                    return
+                if length < 0:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length"})
+                    return
+                if length > MAX_REQUEST_BODY_BYTES:
+                    # Refuse to buffer an oversized body; closing the
+                    # connection prevents the unread bytes from
+                    # desynchronizing a reused keep-alive socket.
+                    self.close_connection = True
+                    self.send_response(HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                    self.send_header("Connection", "close")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                try:
                     raw = self.rfile.read(length).decode("utf-8")
                     data = json.loads(raw) if raw else {}
                 except (ValueError, json.JSONDecodeError):
@@ -550,16 +595,29 @@ class DaisWebServer:
                     if not isinstance(data, dict):
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Config must be an object"})
                         return
+                    errors = dais_config.validate_config(data)
+                    if errors:
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"error": "Invalid config payload", "errors": errors},
+                        )
+                        return
                     current = dais_config.load_config()
-                    updated = dais_config._deep_merge(current, data)
+                    updated = dais_config.merge_config(current, data)
+                    _restore_masked_secrets(updated, current)
                     dais_config.save_config(updated)
                     server_ref.auth_token = str(
                         updated.get("web_server", {}).get("auth_token", "")
                     ).strip()
                     if server_ref.on_config_saved is not None:
-                        server_ref.on_config_saved(updated)
+                        try:
+                            server_ref.on_config_saved(updated)
+                        except Exception as exc:  # noqa: BLE001
+                            # Config is already saved; a failed reload callback
+                            # must not kill the HTTP response mid-flight.
+                            server_ref.add_event(f"⚠️ [Web] Settings saved, but reload failed: {exc}")
                     server_ref.add_event("⚙️ [Web] Settings saved & applied.")
-                    self._send_json(HTTPStatus.OK, {"ok": True, "config": updated})
+                    self._send_json(HTTPStatus.OK, {"ok": True, "config": _mask_secrets(updated)})
                     return
 
                 if server_ref.get_status() == "offline":

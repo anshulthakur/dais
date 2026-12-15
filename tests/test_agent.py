@@ -46,6 +46,14 @@ def _load_agent_for_platform(platform: str, extra_stubs: dict[str, types.ModuleT
     if extra_stubs:
         stubs.update(extra_stubs)
 
+    # Pre-import agent.py's stdlib dependencies outside the patch.dict context
+    # below: patch.dict removes anything imported during the context on exit
+    # (they were not in the snapshot), and a later load would re-import them
+    # re-entrantly, corrupting exception classes (e.g. a JSONDecodeError that
+    # the except clause fails to catch).
+    for _mod_name in ("ipaddress", "json", "socket", "urllib.request"):
+        importlib.import_module(_mod_name)
+
     sys.modules.pop("agent", None)
     with patch.dict(sys.modules, stubs), patch.object(sys, "platform", platform), patch(
         "shutil.which", return_value=None
@@ -124,6 +132,55 @@ class TestCrossPlatformAgent(unittest.TestCase):
         )
         self.assertEqual(result, "Launched vlc.")
 
+    def test_open_desktop_app_windows_never_passes_names_to_shell(self) -> None:
+        pyautogui_stub = types.ModuleType("pyautogui")
+        pyautogui_stub.press = MagicMock()
+        pycaw_pkg = types.ModuleType("pycaw")
+        pycaw_mod = types.ModuleType("pycaw.pycaw")
+        pycaw_mod.AudioUtilities = MagicMock()
+
+        agent = _load_agent_for_platform(
+            "win32",
+            extra_stubs={
+                "pyautogui": pyautogui_stub,
+                "pycaw": pycaw_pkg,
+                "pycaw.pycaw": pycaw_mod,
+            },
+        )
+        malicious = 'notepad" & calc.exe & echo "'
+        with patch("shutil.which", return_value=None), patch("subprocess.Popen") as mock_popen, patch(
+            "os.startfile", create=True
+        ) as mock_startfile:
+            result = agent.open_desktop_app(malicious)
+
+        # The app name must never be embedded in a shell command string.
+        mock_popen.assert_not_called()
+        mock_startfile.assert_called_once_with(malicious)
+        self.assertEqual(result, f"Launched {malicious}.")
+
+    def test_open_desktop_app_windows_launches_resolved_path_executable(self) -> None:
+        pyautogui_stub = types.ModuleType("pyautogui")
+        pyautogui_stub.press = MagicMock()
+        pycaw_pkg = types.ModuleType("pycaw")
+        pycaw_mod = types.ModuleType("pycaw.pycaw")
+        pycaw_mod.AudioUtilities = MagicMock()
+
+        agent = _load_agent_for_platform(
+            "win32",
+            extra_stubs={
+                "pyautogui": pyautogui_stub,
+                "pycaw": pycaw_pkg,
+                "pycaw.pycaw": pycaw_mod,
+            },
+        )
+        with patch("shutil.which", return_value=r"C:\Tools\notepad.exe"), patch(
+            "subprocess.Popen"
+        ) as mock_popen:
+            result = agent.open_desktop_app("notepad")
+
+        mock_popen.assert_called_once_with([r"C:\Tools\notepad.exe"])
+        self.assertEqual(result, "Launched notepad.")
+
     def test_get_edge_context_raises_clear_error_when_browser_missing(self) -> None:
         agent = _load_agent_for_platform("linux")
         with patch.object(agent, "is_cdp_ready", return_value=False), patch.object(
@@ -198,6 +255,116 @@ class TestCrossPlatformAgent(unittest.TestCase):
         self.assertEqual(len(outputs), 1)
         self.assertIn("unreachable", outputs[0].lower())
         mock_speak.assert_called_once()
+
+    def test_process_instruction_isolates_tool_errors_and_continues(self) -> None:
+        agent = _load_agent_for_platform("linux")
+
+        def _tool_call(call_id: str, name: str, arguments: str) -> MagicMock:
+            tc = MagicMock()
+            tc.id = call_id
+            tc.type = "function"
+            tc.function.name = name
+            tc.function.arguments = arguments
+            return tc
+
+        first_msg = MagicMock()
+        first_msg.content = ""
+        first_msg.tool_calls = [
+            _tool_call("call_1", "set_system_volume", '{"level": 40}'),
+            _tool_call("call_2", "open_website", '{"url": "https://example.com"}'),
+        ]
+        first_resp = MagicMock(choices=[MagicMock(message=first_msg)])
+        final_msg = MagicMock()
+        final_msg.content = "Handled the failure."
+        final_msg.tool_calls = []
+        final_resp = MagicMock(choices=[MagicMock(message=final_msg)])
+
+        outputs: list[str] = []
+        with patch.object(agent, "check_llm_health", return_value=(True, "")), patch.object(
+            agent.client.chat.completions,
+            "create",
+            side_effect=[first_resp, final_resp],
+        ) as mock_create, patch.dict(
+            agent.AVAILABLE_TOOLS,
+            {
+                "set_system_volume": MagicMock(side_effect=TimeoutError("page.goto timed out")),
+                "open_website": MagicMock(return_value="Opened"),
+            },
+        ), patch.object(agent, "speak"):
+            agent.process_instruction("do two things", on_output=outputs.append)
+
+        # The failing tool's error must reach the LLM as a tool message, and
+        # the batch must continue with the remaining tool calls.
+        second_call_messages = mock_create.call_args_list[1].kwargs["messages"]
+        tool_msgs = [m for m in second_call_messages if m["role"] == "tool"]
+        self.assertEqual(len(tool_msgs), 2)
+        self.assertIn("set_system_volume failed", tool_msgs[0]["content"])
+        self.assertIn("page.goto timed out", tool_msgs[0]["content"])
+        self.assertEqual(tool_msgs[1]["content"], "Opened")
+        self.assertEqual(mock_create.call_count, 2)
+
+    def test_process_instruction_handles_malformed_tool_arguments(self) -> None:
+        agent = _load_agent_for_platform("linux")
+        bad_call = MagicMock()
+        bad_call.id = "call_1"
+        bad_call.type = "function"
+        bad_call.function.name = "open_website"
+        bad_call.function.arguments = '{"url": "https://example.com"'  # truncated JSON
+
+        first_msg = MagicMock()
+        first_msg.content = ""
+        first_msg.tool_calls = [bad_call]
+        first_resp = MagicMock(choices=[MagicMock(message=first_msg)])
+        final_msg = MagicMock()
+        final_msg.content = "Retrying."
+        final_msg.tool_calls = []
+        final_resp = MagicMock(choices=[MagicMock(message=final_msg)])
+
+        outputs: list[str] = []
+        with patch.object(agent, "check_llm_health", return_value=(True, "")), patch.object(
+            agent.client.chat.completions,
+            "create",
+            side_effect=[first_resp, final_resp],
+        ) as mock_create, patch.object(agent, "speak"):
+            agent.process_instruction("open a site", on_output=outputs.append)
+
+        second_call_messages = mock_create.call_args_list[1].kwargs["messages"]
+        tool_msgs = [m for m in second_call_messages if m["role"] == "tool"]
+        self.assertEqual(len(tool_msgs), 1)
+        self.assertIn("invalid json", tool_msgs[0]["content"].lower())
+        self.assertEqual(mock_create.call_count, 2)
+
+    def test_process_instruction_handles_empty_choices(self) -> None:
+        agent = _load_agent_for_platform("linux")
+        empty_resp = MagicMock(choices=[])
+        outputs: list[str] = []
+        with patch.object(agent, "check_llm_health", return_value=(True, "")), patch.object(
+            agent.client.chat.completions, "create", return_value=empty_resp
+        ) as mock_create, patch.object(agent, "speak") as mock_speak:
+            agent.process_instruction("hello", on_output=outputs.append)
+
+        mock_create.assert_called_once()
+        self.assertEqual(len(outputs), 1)
+        self.assertIn("empty", outputs[0].lower())
+        mock_speak.assert_called_once()
+
+    def test_is_cdp_ready_tracks_rebound_cdp_url(self) -> None:
+        agent = _load_agent_for_platform("linux")
+        probed: list[str] = []
+
+        def fake_urlopen(url, timeout=None):
+            probed.append(str(url))
+            raise OSError("edge not running")
+
+        other_port = int(agent.DEBUG_PORT) + 1111
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            agent.is_cdp_ready()
+            # Simulate reload_config rebinding the module global to a new port.
+            agent.CDP_URL = f"http://localhost:{other_port}"
+            agent.is_cdp_ready()
+
+        self.assertIn(f":{other_port}", probed[1])
+        self.assertNotIn(f":{other_port}", probed[0])
 
     def test_missing_portaudio_degrades_gracefully(self) -> None:
         from unittest.mock import patch as _patch  # noqa: PLC0415
@@ -380,12 +547,17 @@ class TestCrossPlatformAgent(unittest.TestCase):
 
         agent._config["tts"]["enabled"] = True
         agent.speak("Hello there")
+        # speak() is async by default; join the TTS thread before asserting.
+        if agent._tts_thread is not None:
+            agent._tts_thread.join(timeout=1.0)
         engine.say.assert_called_once_with("Hello there")
         engine.runAndWait.assert_called_once()
 
         # Runtime TTS failure should not raise
         engine.runAndWait.side_effect = RuntimeError("espeak missing")
         agent.speak("Still safe")
+        if agent._tts_thread is not None:
+            agent._tts_thread.join(timeout=1.0)
 
     def test_web_search_parses_results_and_handles_error(self) -> None:
         agent = _load_agent_for_platform("linux")
@@ -416,6 +588,59 @@ class TestCrossPlatformAgent(unittest.TestCase):
 
         bad = agent.fetch_webpage("file:///etc/passwd")
         self.assertIn("Unsupported URL scheme", bad)
+
+    def test_http_get_text_blocks_internal_addresses_by_default(self) -> None:
+        agent = _load_agent_for_platform("linux")
+        web_cfg = {**agent._config["web"], "allow_private_networks": False}
+        blocked_urls = [
+            "http://127.0.0.1:8765/api/config",
+            "http://localhost:8765/api/config",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://192.168.1.10/admin",
+            "http://10.0.0.1/",
+        ]
+        with patch.object(agent, "_config", {**agent._config, "web": web_cfg}), patch(
+            "urllib.request.urlopen"
+        ) as mock_urlopen:
+            for url in blocked_urls:
+                with self.assertRaises(ValueError) as ctx:
+                    agent._http_get_text(url)
+                self.assertIn("Blocked", str(ctx.exception))
+            mock_urlopen.assert_not_called()
+
+    def test_http_get_text_allows_private_when_config_enabled(self) -> None:
+        agent = _load_agent_for_platform("linux")
+        web_cfg = {**agent._config["web"], "allow_private_networks": True}
+        fake_resp = MagicMock()
+        fake_resp.headers.get_content_charset.return_value = "utf-8"
+        fake_resp.read.side_effect = [b"<html><body>LAN page</body></html>", b""]
+        with patch.object(agent, "_config", {**agent._config, "web": web_cfg}), patch(
+            "urllib.request.urlopen"
+        ) as mock_urlopen:
+            mock_urlopen.return_value.__enter__.return_value = fake_resp
+            text = agent._http_get_text("http://192.168.1.10/admin")
+        self.assertIn("LAN page", text)
+        mock_urlopen.assert_called_once()
+
+    def test_http_get_text_truncates_at_byte_cap(self) -> None:
+        agent = _load_agent_for_platform("linux")
+        web_cfg = {**agent._config["web"], "max_fetch_bytes": 100}
+        chunks = [b"A" * 64, b"B" * 64, b"C" * 64]
+        fake_resp = MagicMock()
+        fake_resp.headers.get_content_charset.return_value = "utf-8"
+        fake_resp.read.side_effect = chunks
+        with patch.object(agent, "_config", {**agent._config, "web": web_cfg}), patch(
+            "urllib.request.urlopen"
+        ) as mock_urlopen, patch(
+            "socket.getaddrinfo",
+            return_value=[(2, 1, 6, "", ("93.184.216.34", 0))],
+        ):
+            mock_urlopen.return_value.__enter__.return_value = fake_resp
+            text = agent._http_get_text("https://example.com/")
+        self.assertEqual(len(text), 100)
+        self.assertEqual(text, "A" * 64 + "B" * 36)
+        # Reading must stop as soon as the cap is reached.
+        self.assertEqual(fake_resp.read.call_count, 2)
 
     def test_run_command_loop_stays_offline_when_unreachable(self) -> None:
         agent = _load_agent_for_platform("linux")

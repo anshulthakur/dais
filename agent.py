@@ -1,8 +1,10 @@
+import ipaddress
 import json
 import os
 import queue
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -102,7 +104,7 @@ _tts_stop_event = threading.Event()
 _tts_thread: threading.Thread | None = None
 
 # Catch "Hey Sack" and common phonetic STT variants ("hey sac", "hey zach", "hey sag")
-WAKE_PATTERN = re.compile(_config["voice"]["wake_pattern"], re.IGNORECASE)
+WAKE_PATTERN = dais_config.safe_wake_pattern(_config["voice"]["wake_pattern"], logger)
 
 
 def _get_vad_model() -> Any:
@@ -432,9 +434,12 @@ def listen_for_command() -> str:
 
             print("⏳ No command heard, returning to standby.")
 
-def is_cdp_ready(url: str = CDP_URL) -> bool:
+def is_cdp_ready(url: str | None = None) -> bool:
+    # Resolve CDP_URL at call time: default arguments bind at function
+    # definition time, so a fixed default would keep probing the stale debug
+    # port after reload_config() rebinds CDP_URL.
     try:
-        with urllib.request.urlopen(f"{url}/json/version", timeout=1) as resp:
+        with urllib.request.urlopen(f"{url or CDP_URL}/json/version", timeout=1) as resp:
             return resp.status == 200
     except Exception:
         return False
@@ -532,8 +537,16 @@ def open_desktop_app(app_name: str) -> str:
     target = app_name.strip()
     try:
         if IS_WINDOWS:
-            # Keeps your exact Windows behavior: resolves App Paths & PATH without blocking
-            subprocess.Popen(f'start "" "{target}"', shell=True)
+            # Resolve via PATH first; otherwise hand the plain name to
+            # ShellExecute (os.startfile), which also covers App Paths
+            # registrations and file associations. Neither path involves a
+            # shell, so names containing quotes or metacharacters cannot
+            # break out into command injection.
+            exe = shutil.which(target) or shutil.which(target.lower())
+            if exe:
+                subprocess.Popen([exe])
+            else:
+                os.startfile(target)  # type: ignore[attr-defined]
         else:
             # On Linux, pass an argument list (no shell=True) and detach the session
             exe = shutil.which(target) or shutil.which(target.lower())
@@ -676,15 +689,79 @@ class _DuckDuckGoLiteParser(HTMLParser):
             self._current_snippet.append(data)
 
 
-def _http_get_text(url: str) -> str:
+MAX_FETCH_CHUNK_SIZE = 64 * 1024
+
+
+def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """True for loopback, link-local (incl. cloud metadata), private, and other non-public addresses."""
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    )
+
+
+def _check_fetch_url_allowed(url: str) -> None:
+    """Rejects URLs pointing at internal networks unless explicitly allowed in config.
+
+    Guards against prompt-injection-driven SSRF (e.g. fetched page content
+    instructing the LLM to request localhost, cloud metadata, or LAN hosts).
+    """
     web_cfg = _config["web"]
+    if web_cfg.get("allow_private_networks", False):
+        return
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").strip("[]")
+    if not host:
+        raise ValueError("Blocked fetch: URL has no host.")
+    if host.lower() == "localhost":
+        raise ValueError(f"Blocked fetch to internal address '{host}'.")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        if _is_blocked_ip(ip):
+            raise ValueError(f"Blocked fetch to internal address '{host}'.")
+        return
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except socket.gaierror as exc:
+        raise ValueError(f"Cannot resolve host '{host}': {exc}") from exc
+    for info in infos:
+        addr = info[4][0]
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            continue
+        if _is_blocked_ip(ip):
+            raise ValueError(f"Blocked fetch to internal address '{host}' ({addr}).")
+
+
+def _http_get_text(url: str) -> str:
+    _check_fetch_url_allowed(url)
+    web_cfg = _config["web"]
+    max_bytes = int(web_cfg.get("max_fetch_bytes", MAX_FETCH_CHUNK_SIZE))
     req = urllib.request.Request(
         url,
         headers={"User-Agent": web_cfg["user_agent"]},
     )
     with urllib.request.urlopen(req, timeout=float(web_cfg["timeout"])) as resp:
         charset = resp.headers.get_content_charset() or "utf-8"
-        return resp.read().decode(charset, errors="replace")
+        chunks: list[bytes] = []
+        received = 0
+        while True:
+            chunk = resp.read(MAX_FETCH_CHUNK_SIZE)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            received += len(chunk)
+            if received >= max_bytes:
+                break
+        return b"".join(chunks)[:max_bytes].decode(charset, errors="replace")
 
 
 def web_search(query: str, max_results: int | None = None) -> str:
@@ -776,7 +853,9 @@ SYSTEM_PROMPT = _config["llm"]["system_prompt"]
 
 client = OpenAI(
     base_url=_config["llm"]["base_url"],
-    api_key=_config["llm"]["api_key"],
+    # OpenAI-compatible local servers (vLLM, llama.cpp, LM Studio) ignore the
+    # key value, but the client library rejects an empty string outright.
+    api_key=_config["llm"]["api_key"] or "not-needed",
     timeout=float(_config["llm"]["timeout"]),
 )
 
@@ -991,6 +1070,11 @@ def process_instruction(
             reasoning_effort=llm_cfg["reasoning_effort"],
         )
 
+        if not response.choices:
+            emit("⚠️ LLM server returned an empty response (no choices).")
+            speak("The LLM server returned an empty response.")
+            return
+
         msg = response.choices[0].message
         if not msg.tool_calls:
             reply = (msg.content or "").strip()
@@ -1021,14 +1105,27 @@ def process_instruction(
             if call.type != "function":
                 continue
             func_name = call.function.name
-            args = json.loads(call.function.arguments)
-            emit(f"⚙️ Step {idx}: {func_name}({args})")
-            if func_name in AVAILABLE_TOOLS:
-                result = str(AVAILABLE_TOOLS[func_name](**args))
+            try:
+                args = json.loads(call.function.arguments)
+            except json.JSONDecodeError:
+                emit(f"⚙️ Step {idx}: {func_name}(...)")
+                result = (
+                    f"Error: invalid JSON arguments for {func_name}: "
+                    f"{call.function.arguments!r}"
+                )
             else:
-                result = f"Unknown tool: {func_name}"
+                emit(f"⚙️ Step {idx}: {func_name}({args})")
+                try:
+                    if func_name in AVAILABLE_TOOLS:
+                        result = str(AVAILABLE_TOOLS[func_name](**args))
+                    else:
+                        result = f"Unknown tool: {func_name}"
+                except Exception as exc:
+                    logger.exception("Tool %s failed", func_name)
+                    result = f"Error: {func_name} failed: {exc}"
             last_tool_result = result
-            emit(f"   ✅ {result}")
+            icon = "❌" if result.startswith(("Error:", "Unknown tool:")) else "✅"
+            emit(f"   {icon} {result}")
             messages.append(
                 {
                     "role": "tool",
@@ -1172,12 +1269,12 @@ def reload_config() -> dict[str, Any]:
     PROFILE_DIR = _config["browser"]["profile_dir"]
     DEBUG_PORT = int(_config["browser"]["debug_port"])
     CDP_URL = f"http://localhost:{DEBUG_PORT}"
-    WAKE_PATTERN = re.compile(_config["voice"]["wake_pattern"], re.IGNORECASE)
+    WAKE_PATTERN = dais_config.safe_wake_pattern(_config["voice"]["wake_pattern"], logger)
     SYSTEM_PROMPT = _config["llm"]["system_prompt"]
 
     client = OpenAI(
         base_url=_config["llm"]["base_url"],
-        api_key=_config["llm"]["api_key"],
+        api_key=_config["llm"]["api_key"] or "not-needed",
         timeout=float(_config["llm"]["timeout"]),
     )
     _tts_engine = None

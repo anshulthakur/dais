@@ -1,4 +1,5 @@
 import importlib
+import json
 import logging
 import os
 import queue
@@ -376,6 +377,99 @@ class TestDaisConfigAndAutostart(unittest.TestCase):
                 self.assertIn("browser", loaded)
                 self.assertIn("voice", loaded)
 
+    def test_validate_config_accepts_defaults_and_rejects_bad_values(self) -> None:
+        self.assertEqual(dais_config.validate_config(dais_config.DEFAULT_CONFIG), [])
+        self.assertFalse(dais_config.DEFAULT_CONFIG["web"]["allow_private_networks"])
+        self.assertEqual(dais_config.DEFAULT_CONFIG["web"]["max_fetch_bytes"], 5 * 1024 * 1024)
+        self.assertEqual(
+            dais_config.validate_config(
+                {"llm": {"model": "phi4-mini"}, "voice": {"wake_pattern": "hey sack"}}
+            ),
+            [],
+        )
+        errors = dais_config.validate_config(
+            {
+                "llm": {"timeout": "abc"},
+                "voice": {"wake_pattern": "([unclosed"},
+                "web_server": {"port": 99999},
+            }
+        )
+        self.assertEqual(len(errors), 3)
+        self.assertTrue(any("llm.timeout" in e for e in errors))
+        self.assertTrue(any("voice.wake_pattern" in e for e in errors))
+        self.assertTrue(any("web_server.port" in e for e in errors))
+        errors = dais_config.validate_config({"llm": "oops"})
+        self.assertEqual(len(errors), 1)
+        self.assertIn("llm", errors[0])
+        errors = dais_config.validate_config({"totally_unknown_section": {"x": 1}})
+        self.assertEqual(len(errors), 1)
+
+    def test_sanitize_config_repairs_invalid_values(self) -> None:
+        broken = {
+            "llm": "oops",  # non-dict section falls back to defaults
+            "voice": {"wake_pattern": "([unclosed", "sample_rate": "16000"},
+            "web_server": {"port": 99999},
+            "unknown_section": {"x": 1},
+        }
+        cleaned = dais_config.sanitize_config(broken)
+        self.assertEqual(cleaned["llm"], dais_config.DEFAULT_CONFIG["llm"])
+        self.assertEqual(cleaned["voice"]["wake_pattern"], dais_config.DEFAULT_WAKE_PATTERN)
+        self.assertEqual(cleaned["voice"]["sample_rate"], 16000)
+        self.assertEqual(cleaned["web_server"]["port"], 8765)
+        self.assertNotIn("unknown_section", cleaned)
+        self.assertEqual(dais_config.validate_config(cleaned), [])
+
+    def test_save_config_writes_atomically_via_replace(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = Path(tmpdir) / "config.json"
+            with patch.object(dais_config, "get_config_path", return_value=cfg), patch.object(
+                dais_config.os, "replace", wraps=os.replace
+            ) as mock_replace:
+                dais_config.save_config({"llm": {"model": "atomic-test"}})
+            mock_replace.assert_called_once()
+            _src, dst = mock_replace.call_args[0]
+            self.assertEqual(Path(dst), cfg)
+            self.assertEqual(
+                json.loads(cfg.read_text(encoding="utf-8"))["llm"]["model"], "atomic-test"
+            )
+            self.assertEqual([p.name for p in Path(tmpdir).iterdir()], ["config.json"])
+
+    def test_load_config_warns_on_unparseable_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = Path(tmpdir) / "config.json"
+            cfg.write_text("{ this is not json", encoding="utf-8")
+            with patch.object(dais_config, "get_config_path", return_value=cfg):
+                with self.assertLogs("dais", level="WARNING") as logs:
+                    config = dais_config.load_config()
+            self.assertTrue(any("config" in line.lower() for line in logs.output))
+            self.assertEqual(config["llm"]["model"], dais_config.DEFAULT_CONFIG["llm"]["model"])
+
+    def test_agent_import_falls_back_on_invalid_wake_pattern(self) -> None:
+        from tests.test_agent import _load_agent_for_platform  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "config.json"
+            cfg_path.write_text('{"voice": {"wake_pattern": "([unclosed"}}', encoding="utf-8")
+            with patch.dict(os.environ, {"DAIS_CONFIG": str(cfg_path)}):
+                agent = _load_agent_for_platform("linux")
+                self.assertEqual(agent.WAKE_PATTERN.pattern, dais_config.DEFAULT_WAKE_PATTERN)
+                agent.reload_config()  # a bad reload must not raise either
+                self.assertEqual(agent.WAKE_PATTERN.pattern, dais_config.DEFAULT_WAKE_PATTERN)
+
+    def test_agent_import_uses_placeholder_for_empty_api_key(self) -> None:
+        from tests.test_agent import _load_agent_for_platform  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "config.json"
+            cfg_path.write_text('{"llm": {"api_key": ""}}', encoding="utf-8")
+            with patch.dict(os.environ, {"DAIS_CONFIG": str(cfg_path)}):
+                agent = _load_agent_for_platform("linux")
+                agent.OpenAI.assert_any_call(
+                    base_url=dais_config.DEFAULT_CONFIG["llm"]["base_url"],
+                    api_key="not-needed",
+                    timeout=dais_config.DEFAULT_CONFIG["llm"]["timeout"],
+                )
+
     def test_agent_uses_configured_llm_and_browser_settings(self) -> None:
         from tests.test_agent import _load_agent_for_platform  # noqa: PLC0415
 
@@ -405,8 +499,11 @@ class TestDaisConfigAndAutostart(unittest.TestCase):
         self.assertTrue(sh_path.exists())
         self.assertTrue(ps1_path.exists())
 
-        res = subprocess.run(["bash", "-n", str(sh_path)], capture_output=True, text=True)
-        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        # `bash -n` syntax check only where a POSIX shell can interpret the
+        # path; Windows bash (WSL/Git Bash) mangles native backslash paths.
+        if os.name == "posix":
+            res = subprocess.run(["bash", "-n", str(sh_path)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
 
         ps1_text = ps1_path.read_text(encoding="utf-8")
         self.assertIn("dais_config.ensure_config_file()", ps1_text)
@@ -765,6 +862,65 @@ class TestDaisGui(unittest.TestCase):
         self.assertEqual(configured.level, logging.DEBUG)
         for handler in configured.handlers:
             self.assertEqual(handler.level, logging.DEBUG)
+
+    def test_lan_server_start_degrades_on_port_error(self) -> None:
+        gui = _load_gui_module()
+        bridge = MagicMock()
+        label = MagicMock()
+        with patch.object(gui.agent, "start_web_server", side_effect=OSError(98, "port in use")):
+            server = gui._start_lan_server(bridge, label)
+        self.assertIsNone(server)
+        bridge.output_received.emit.assert_called_once()
+        self.assertIn("LAN web server", bridge.output_received.emit.call_args[0][0])
+        label.setText.assert_called_once()
+
+    def test_lan_server_start_returns_server_on_success(self) -> None:
+        gui = _load_gui_module()
+        bridge = MagicMock()
+        label = MagicMock()
+        sentinel = MagicMock()
+        with patch.object(gui.agent, "start_web_server", return_value=sentinel):
+            server = gui._start_lan_server(bridge, label)
+        self.assertIs(server, sentinel)
+        bridge.output_received.emit.assert_not_called()
+
+    def test_flush_before_exit_flushes_streams_and_handlers(self) -> None:
+        gui = _load_gui_module()
+        flushed: list[str] = []
+
+        class FakeStream:
+            def flush(self):
+                flushed.append("stream")
+
+        handler = MagicMock()
+        old_stdout, old_stderr = sys.stdout, sys.stderr
+        root = logging.getLogger()
+        old_handlers = root.handlers[:]
+        try:
+            sys.stdout = FakeStream()  # type: ignore[assignment]
+            sys.stderr = FakeStream()  # type: ignore[assignment]
+            root.handlers = [handler]
+            gui._flush_before_exit()
+        finally:
+            sys.stdout, sys.stderr = old_stdout, old_stderr
+            root.handlers = old_handlers
+        self.assertEqual(flushed, ["stream", "stream"])
+        handler.flush.assert_called_once()
+
+    def test_flush_before_exit_survives_closed_streams(self) -> None:
+        gui = _load_gui_module()
+
+        class BrokenStream:
+            def flush(self):
+                raise ValueError("I/O operation on closed file")
+
+        old_stdout, old_stderr = sys.stdout, sys.stderr
+        try:
+            sys.stdout = BrokenStream()  # type: ignore[assignment]
+            sys.stderr = BrokenStream()  # type: ignore[assignment]
+            gui._flush_before_exit()  # must not raise
+        finally:
+            sys.stdout, sys.stderr = old_stdout, old_stderr
 
 
 if __name__ == "__main__":
