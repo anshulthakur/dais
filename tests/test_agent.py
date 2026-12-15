@@ -1,6 +1,8 @@
 import importlib
 import subprocess
 import sys
+import threading
+import time
 import types
 import unittest
 from unittest.mock import MagicMock, patch
@@ -508,7 +510,8 @@ class TestCrossPlatformAgent(unittest.TestCase):
 
         with patch.object(agent, "_speak_with_piper", return_value=True) as mock_piper:
             agent.speak("**Hello** world", blocking=True)
-            mock_piper.assert_called_once_with("Hello world")
+            mock_piper.assert_called_once()
+            self.assertEqual(mock_piper.call_args[0][0], "Hello world")
             engine.say.assert_not_called()
 
         with patch.object(agent, "_speak_with_piper", return_value=False):
@@ -534,7 +537,8 @@ class TestCrossPlatformAgent(unittest.TestCase):
             agent.speak("Long response text")
             if agent._tts_thread is not None:
                 agent._tts_thread.join(timeout=1.0)
-        mock_sync.assert_called_once_with("Long response text")
+        mock_sync.assert_called_once()
+        self.assertEqual(mock_sync.call_args[0][0], "Long response text")
 
     def test_speak_respects_enabled_flag_and_handles_errors(self) -> None:
         agent = _load_agent_for_platform("linux")
@@ -558,6 +562,123 @@ class TestCrossPlatformAgent(unittest.TestCase):
         agent.speak("Still safe")
         if agent._tts_thread is not None:
             agent._tts_thread.join(timeout=1.0)
+
+    def test_speak_interrupt_invalidates_stale_generation(self) -> None:
+        agent = _load_agent_for_platform("linux")
+        agent._config["tts"]["enabled"] = True
+        agent.sd = MagicMock()
+        # The generation counter is the mechanism: a stale thread must not
+        # reach the audio backend after a newer speak()/stop_speaking() bumped it.
+        self.assertTrue(hasattr(agent, "_tts_generation"), "missing TTS generation counter")
+        entered = threading.Event()
+        proceed = threading.Event()
+        played_generations: list[int] = []
+
+        def fake_sync(*args: object) -> None:
+            generation = int(args[1]) if len(args) > 1 else -1
+            entered.set()
+            # Simulate slow synthesis: the interrupt (speak/stop) lands here.
+            proceed.wait(timeout=2.0)
+            if generation == getattr(agent, "_tts_generation", None):
+                played_generations.append(generation)
+                agent.sd.play(MagicMock())
+
+        with patch.object(agent, "_speak_sync", side_effect=fake_sync):
+            agent.speak("first utterance")
+            self.assertTrue(entered.wait(timeout=2.0))
+            agent.speak("second utterance")  # bumps generation, interrupts first
+            agent._tts_stop_event.clear()  # emulate the old race: stop cleared early
+            proceed.set()
+            if agent._tts_thread is not None:
+                agent._tts_thread.join(timeout=2.0)
+            time.sleep(0.1)  # give the stale thread a chance to resume
+
+        # Only the current (second) generation may reach the audio backend;
+        # the stale first-generation thread must be invalidated by the counter
+        # even though _tts_stop_event was cleared before it re-checked.
+        self.assertEqual(played_generations, [agent._tts_generation])
+
+    def _run_voice_listener_once(self, agent, *, tts_playing: bool):
+        """Runs one voice-listener iteration; returns (chime, stop, commands, queue) mocks."""
+        outputs: list[str] = []
+        commands: list[str] = []
+        fake_match = MagicMock()
+        fake_match.end.return_value = len("hey sack ")
+        wake = MagicMock()
+        wake.match.return_value = fake_match
+        agent.agent_busy.clear()
+        agent.sd = MagicMock()
+        agent.record_utterance = MagicMock(return_value=b"\x00" * 5000)
+        tts_done = threading.Event()
+        if tts_playing:
+            # Simulate active TTS playback: a live (non-finished) TTS thread.
+            agent._tts_thread = threading.Thread(
+                target=lambda: tts_done.wait(timeout=5.0), daemon=True
+            )
+            agent._tts_thread.start()
+
+        mock_queue = MagicMock()
+        try:
+            with patch.object(agent, "WAKE_PATTERN", wake), patch.object(
+                agent, "transcribe_audio", return_value="hey sack open youtube"
+            ), patch.object(agent, "stop_speaking") as mock_stop, patch.object(
+                agent, "play_chime"
+            ) as mock_chime, patch.object(agent, "stop_event") as mock_stop_event, patch.object(
+                agent.time, "sleep"
+            ), patch.object(agent, "command_queue", mock_queue):
+                mock_stop_event.is_set.side_effect = [False, True]
+                agent.voice_listener_worker(
+                    on_output=outputs.append, on_voice_command=commands.append
+                )
+        finally:
+            tts_done.set()
+            agent._tts_thread = None
+        return mock_chime, mock_stop, commands, mock_queue
+
+    def test_voice_listener_drops_wake_word_while_tts_playing(self) -> None:
+        agent = _load_agent_for_platform("linux")
+        agent.llm_online.set()
+        mock_chime, mock_stop, commands, mock_queue = self._run_voice_listener_once(
+            agent, tts_playing=True
+        )
+
+        # Wake word detected during active TTS playback: dropped as self-echo,
+        # no chime, no stop, no queued command.
+        mock_chime.assert_not_called()
+        mock_stop.assert_not_called()
+        self.assertEqual(commands, [])
+        mock_queue.put.assert_not_called()
+
+    def test_voice_listener_accepts_wake_word_when_tts_idle(self) -> None:
+        agent = _load_agent_for_platform("linux")
+        agent.llm_online.set()
+        mock_chime, mock_stop, commands, mock_queue = self._run_voice_listener_once(
+            agent, tts_playing=False
+        )
+
+        # No TTS playing: the wake word must be processed as before (barge-in
+        # path intact — stop_speaking still fires, command still queued).
+        mock_chime.assert_called_once()
+        mock_stop.assert_called_once()
+        self.assertEqual(commands, ["open youtube"])
+        mock_queue.put.assert_called_once_with("open youtube")
+
+    def test_reload_config_serializes_with_config_lock(self) -> None:
+        agent = _load_agent_for_platform("linux")
+        done = threading.Event()
+
+        def delayed_reload() -> None:
+            agent.reload_config()
+            done.set()
+
+        with patch.object(agent.dais_config, "load_config", return_value=agent._config):
+            with agent._config_lock:
+                worker = threading.Thread(target=delayed_reload, daemon=True)
+                worker.start()
+                # A concurrent reload must block while the lock is held.
+                self.assertFalse(done.wait(timeout=0.3))
+            worker.join(timeout=5.0)
+        self.assertTrue(done.is_set())
 
     def test_web_search_parses_results_and_handles_error(self) -> None:
         agent = _load_agent_for_platform("linux")

@@ -102,6 +102,13 @@ _piper_voice: Any = None
 _tts_lock = threading.Lock()
 _tts_stop_event = threading.Event()
 _tts_thread: threading.Thread | None = None
+# Bumped by every stop_speaking()/speak() interrupt. Threads capture their
+# generation at spawn so a stale thread aborts even when the stop event gets
+# cleared by a newer speak() before the stale thread re-checks it.
+_tts_generation = 0
+# Serializes reload_config() so concurrent settings writers (GUI, web server)
+# cannot interleave a torn config rebind.
+_config_lock = threading.RLock()
 
 # Catch "Hey Sack" and common phonetic STT variants ("hey sac", "hey zach", "hey sag")
 WAKE_PATTERN = dais_config.safe_wake_pattern(_config["voice"]["wake_pattern"], logger)
@@ -191,7 +198,7 @@ def _get_piper_voice() -> Any:
     return _piper_voice
 
 
-def _speak_with_piper(text: str) -> bool:
+def _speak_with_piper(text: str, generation: int) -> bool:
     """Synthesizes and plays speech via Piper ONNX; returns True on success."""
     if sd is None:
         return False
@@ -205,10 +212,14 @@ def _speak_with_piper(text: str) -> bool:
 
     if hasattr(voice, "synthesize_stream_raw"):
         for raw_bytes in voice.synthesize_stream_raw(text):
+            if generation != _tts_generation:
+                return False  # interrupted mid-synthesis
             arr = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32) / 32768.0
             chunks.append(arr)
     else:
         for chunk in voice.synthesize(text):
+            if generation != _tts_generation:
+                return False  # interrupted mid-synthesis
             if hasattr(chunk, "audio_float_array"):
                 chunks.append(np.asarray(chunk.audio_float_array, dtype=np.float32))
             elif hasattr(chunk, "audio_int16_array"):
@@ -216,14 +227,14 @@ def _speak_with_piper(text: str) -> bool:
                     np.asarray(chunk.audio_int16_array, dtype=np.int16).astype(np.float32) / 32768.0
                 )
 
-    if not chunks:
+    if not chunks or generation != _tts_generation:
         return False
     audio = np.concatenate(chunks) * volume
     sd.play(audio, samplerate=sample_rate)
     duration = len(audio) / float(sample_rate)
     deadline = time.monotonic() + duration
     while time.monotonic() < deadline:
-        if _tts_stop_event.is_set() or stop_event.is_set():
+        if _tts_stop_event.is_set() or stop_event.is_set() or generation != _tts_generation:
             sd.stop()
             return True
         time.sleep(0.05)
@@ -233,6 +244,8 @@ def _speak_with_piper(text: str) -> bool:
 
 def stop_speaking() -> str:
     """Immediately stops any active TTS playback (Piper or pyttsx3)."""
+    global _tts_generation
+    _tts_generation += 1
     _tts_stop_event.set()
     if sd is not None:
         try:
@@ -247,23 +260,25 @@ def stop_speaking() -> str:
     return "Stopped speaking."
 
 
-def _speak_sync(cleaned: str) -> None:
+def _speak_sync(cleaned: str, generation: int) -> None:
     engine_pref = str(_config["tts"].get("engine", "auto")).strip().lower()
     try:
         with _tts_lock:
-            if _tts_stop_event.is_set() or stop_event.is_set():
+            if _tts_stop_event.is_set() or stop_event.is_set() or generation != _tts_generation:
                 return
             if engine_pref in ("auto", "piper"):
                 try:
-                    if _speak_with_piper(cleaned):
+                    if _speak_with_piper(cleaned, generation):
                         return
                 except Exception as exc:
                     logger.debug("Piper TTS unavailable (%s); falling back to pyttsx3.", exc)
-                if engine_pref == "piper":
+                # Do not fall back to pyttsx3 when Piper was interrupted or
+                # explicitly required — the stop request must win.
+                if engine_pref == "piper" or generation != _tts_generation or _tts_stop_event.is_set():
                     return
 
             engine = _get_tts_engine()
-            if _tts_stop_event.is_set() or stop_event.is_set():
+            if _tts_stop_event.is_set() or stop_event.is_set() or generation != _tts_generation:
                 return
             engine.say(cleaned)
             engine.runAndWait()
@@ -272,9 +287,15 @@ def _speak_sync(cleaned: str) -> None:
         pass
 
 
+def _tts_playback_active() -> bool:
+    """True while an asynchronous TTS utterance is still playing."""
+    thread = _tts_thread
+    return thread is not None and thread.is_alive()
+
+
 def speak(text: str, blocking: bool = False) -> None:
     """Speaks cleaned text aloud asynchronously (or synchronously when blocking=True)."""
-    global _tts_thread
+    global _tts_thread, _tts_generation
     if not _config["tts"]["enabled"]:
         return
     cleaned = clean_text_for_tts(text)
@@ -283,12 +304,13 @@ def speak(text: str, blocking: bool = False) -> None:
 
     stop_speaking()
     _tts_stop_event.clear()
+    generation = _tts_generation
 
     if blocking:
-        _speak_sync(cleaned)
+        _speak_sync(cleaned, generation)
         return
 
-    _tts_thread = threading.Thread(target=_speak_sync, args=(cleaned,), daemon=True)
+    _tts_thread = threading.Thread(target=_speak_sync, args=(cleaned, generation), daemon=True)
     _tts_thread.start()
 
 
@@ -390,49 +412,6 @@ def transcribe_audio(audio: np.ndarray) -> str:
     )
     return " ".join(seg.text for seg in segments).strip()
 
-
-def listen_for_command() -> str:
-    """
-    Listens hands-free for 'Hey Sack'. Supports both:
-      1. One-shot: 'Hey Sack, play In the End by Linkin Park'
-      2. Two-step: 'Hey Sack' -> chime -> 'Play In the End by Linkin Park'
-    """
-    if sd is None:
-        raise RuntimeError(
-            "PortAudio library not found. Install it (e.g. 'sudo apt install libportaudio2') for voice input."
-        )
-    with sd.InputStream(samplerate=16000, channels=1, dtype="float32", blocksize=512) as stream:
-        print("\n💤 Standby — say 'Hey Sack' + your command...")
-        while True:
-            utterance = record_utterance(stream, silence_timeout=1.1)
-            if utterance is None or len(utterance) < 4000:  # Ignore clicks/coughs under 0.25s
-                continue
-
-            transcript = transcribe_audio(utterance)
-            if not transcript:
-                continue
-
-            match = WAKE_PATTERN.match(transcript)
-            if not match:
-                # Room chatter without the wake word — ignore silently
-                continue
-
-            command = transcript[match.end():].strip()
-            if command:
-                play_chime()
-                print(f"🗣️ Command: {command}")
-                return command
-
-            # User only said "Hey Sack" and paused — chime and capture the command
-            play_chime()
-            print("👂 Listening for your command...")
-            follow_up = record_utterance(stream, silence_timeout=1.2, wait_for_speech_timeout=6.0)
-            if follow_up is not None and len(follow_up) >= 4000:
-                command = transcribe_audio(follow_up)
-                print(f"🗣️ Command: {command}")
-                return command
-
-            print("⏳ No command heard, returning to standby.")
 
 def is_cdp_ready(url: str | None = None) -> bool:
     # Resolve CDP_URL at call time: default arguments bind at function
@@ -834,18 +813,6 @@ AVAILABLE_TOOLS = {
 # --- VOICE RECORDING & TRANSCRIPTION ---
 
 
-def listen_from_mic(duration: int = 5, fs: int = 16000) -> str:
-    if sd is None:
-        return "PortAudio library not found. Install libportaudio2 for microphone input."
-    print(f"🎤 Listening for {duration} seconds... Speak now!")
-    recording = sd.rec(int(duration * fs), samplerate=fs, channels=1, dtype="float32")
-    sd.wait()
-    audio = np.squeeze(recording)
-    segments, _ = _get_stt_model().transcribe(audio, beam_size=1)
-    text = " ".join(seg.text for seg in segments).strip()
-    print(f"🗣️ You said: {text}")
-    return text
-
 
 # --- LLM PLANNER & EXECUTOR ---
 
@@ -1185,6 +1152,13 @@ def voice_listener_worker(
             if not match:
                 continue
 
+            if _tts_playback_active():
+                # Self-echo guard: DAIS's own voice bleeding through the mic
+                # can produce phantom wake-word matches; drop them instead of
+                # acting on DAIS's own speech.
+                logger.debug("Dropping wake-word match during active TTS playback.")
+                continue
+
             command = transcript[match.end():].strip()
             if command:
                 stop_speaking()
@@ -1255,38 +1229,42 @@ def reload_config() -> dict[str, Any]:
     global _config, EDGE_EXE, USER_DATA_DIR, PROFILE_DIR, DEBUG_PORT, CDP_URL
     global WAKE_PATTERN, SYSTEM_PROMPT, client, _tts_engine, _piper_voice, _stt_model
 
-    old_whisper = dict(_config["whisper"])
-    _config = dais_config.load_config()
-    dais_logging.set_log_level(_config["logging"]["level"])
-    logger.info("Configuration reloaded (log_level=%s).", _config["logging"]["level"])
+    # Serialize config rebinds: GUI, web-server, and voice threads can all
+    # trigger a reload, and a torn rebind leaves globals reading from two
+    # different config generations.
+    with _config_lock:
+        old_whisper = dict(_config["whisper"])
+        _config = dais_config.load_config()
+        dais_logging.set_log_level(_config["logging"]["level"])
+        logger.info("Configuration reloaded (log_level=%s).", _config["logging"]["level"])
 
-    EDGE_EXE = _config["browser"]["executable"] or _default_edge_exe()
-    USER_DATA_DIR = (
-        os.path.expanduser(_config["browser"]["user_data_dir"])
-        if _config["browser"]["user_data_dir"]
-        else _default_user_data_dir()
-    )
-    PROFILE_DIR = _config["browser"]["profile_dir"]
-    DEBUG_PORT = int(_config["browser"]["debug_port"])
-    CDP_URL = f"http://localhost:{DEBUG_PORT}"
-    WAKE_PATTERN = dais_config.safe_wake_pattern(_config["voice"]["wake_pattern"], logger)
-    SYSTEM_PROMPT = _config["llm"]["system_prompt"]
+        EDGE_EXE = _config["browser"]["executable"] or _default_edge_exe()
+        USER_DATA_DIR = (
+            os.path.expanduser(_config["browser"]["user_data_dir"])
+            if _config["browser"]["user_data_dir"]
+            else _default_user_data_dir()
+        )
+        PROFILE_DIR = _config["browser"]["profile_dir"]
+        DEBUG_PORT = int(_config["browser"]["debug_port"])
+        CDP_URL = f"http://localhost:{DEBUG_PORT}"
+        WAKE_PATTERN = dais_config.safe_wake_pattern(_config["voice"]["wake_pattern"], logger)
+        SYSTEM_PROMPT = _config["llm"]["system_prompt"]
 
-    client = OpenAI(
-        base_url=_config["llm"]["base_url"],
-        api_key=_config["llm"]["api_key"] or "not-needed",
-        timeout=float(_config["llm"]["timeout"]),
-    )
-    _tts_engine = None
-    _piper_voice = None
-    if (
-        _config["whisper"]["model"] != old_whisper.get("model")
-        or _config["whisper"]["device"] != old_whisper.get("device")
-        or _config["whisper"]["compute_type"] != old_whisper.get("compute_type")
-    ):
-        _stt_model = None
-    health_check_requested.set()
-    return _config
+        client = OpenAI(
+            base_url=_config["llm"]["base_url"],
+            api_key=_config["llm"]["api_key"] or "not-needed",
+            timeout=float(_config["llm"]["timeout"]),
+        )
+        _tts_engine = None
+        _piper_voice = None
+        if (
+            _config["whisper"]["model"] != old_whisper.get("model")
+            or _config["whisper"]["device"] != old_whisper.get("device")
+            or _config["whisper"]["compute_type"] != old_whisper.get("compute_type")
+        ):
+            _stt_model = None
+        health_check_requested.set()
+        return _config
 
 
 def run_command_loop(
