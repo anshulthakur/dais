@@ -815,6 +815,7 @@ class TestDaisGui(unittest.TestCase):
                 dlg.llm_model.setText("llama3.2:3b")
                 dlg.tts_enabled.setChecked(False)
                 dlg.edge_port.setValue(9555)
+                dlg.web_host.setText("127.0.0.1")
                 dlg.log_level.setCurrentText("DEBUG")
                 dlg.font_size.setCurrentIndex(3)
 
@@ -827,8 +828,27 @@ class TestDaisGui(unittest.TestCase):
                 self.assertEqual(saved["llm"]["model"], "llama3.2:3b")
                 self.assertFalse(saved["tts"]["enabled"])
                 self.assertEqual(saved["browser"]["debug_port"], 9555)
+                self.assertEqual(saved["web_server"]["host"], "127.0.0.1")
                 self.assertEqual(saved["logging"]["level"], "DEBUG")
                 self.assertEqual(saved["ui"]["font_size"], "extra_large")
+
+    def test_settings_dialog_rejects_invalid_wake_pattern(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "config.json"
+            with patch.dict(os.environ, {"DAIS_CONFIG": str(cfg_path)}):
+                gui = _load_gui_module()
+                dlg = gui.SettingsDialog()
+                dlg.wake_pattern.setText("([unclosed")
+
+                with patch.object(gui.QMessageBox, "warning") as mock_warn, patch.object(
+                    gui.agent, "reload_config"
+                ) as mock_reload:
+                    dlg._save_and_accept()
+
+                self.assertFalse(dlg.accepted)
+                mock_warn.assert_called_once()
+                mock_reload.assert_not_called()
+                self.assertFalse(cfg_path.exists())
 
     def test_font_size_applied_to_window_and_chat(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir, patch.dict(

@@ -23,3 +23,6 @@ The word to activate this script via voice.
 
 ### DRY principle
 * For python, put imports on the top of the file instead of importing at the place of first use.
+
+### Git commit control
+* Do not commit anything to git without explicitly asking for permission

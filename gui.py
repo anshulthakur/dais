@@ -186,6 +186,8 @@ class SettingsDialog(QDialog):
         self.edge_port.setValue(int(browser_cfg["debug_port"]))
         self.web_enabled = QCheckBox("Enable LAN Web Server (restart)")
         self.web_enabled.setChecked(bool(ws_cfg["enabled"]))
+        self.web_host = QLineEdit(str(ws_cfg.get("host", "0.0.0.0")))
+        self.web_host.setPlaceholderText("0.0.0.0")
         self.web_port = QSpinBox()
         self.web_port.setRange(1024, 65535)
         self.web_port.setValue(int(ws_cfg["port"]))
@@ -205,6 +207,7 @@ class SettingsDialog(QDialog):
         net_form.addRow("Edge User Data Dir:", self.edge_user_data)
         net_form.addRow("Edge CDP Port:", self.edge_port)
         net_form.addRow(self.web_enabled)
+        net_form.addRow("Web Listen IP (restart):", self.web_host)
         net_form.addRow("Web Server Port (restart):", self.web_port)
         net_form.addRow("Web Auth Token:", self.web_token)
         net_form.addRow("Log Level:", self.log_level)
@@ -251,6 +254,7 @@ class SettingsDialog(QDialog):
             },
             "web_server": {
                 "enabled": self.web_enabled.isChecked(),
+                "host": self.web_host.text().strip() or "0.0.0.0",
                 "port": int(self.web_port.value()),
                 "auth_token": self.web_token.text().strip(),
             },
@@ -265,6 +269,14 @@ class SettingsDialog(QDialog):
 
     def _save_and_accept(self) -> None:
         updated = self.build_updated_config()
+        errors = dais_config.validate_config(updated)
+        if errors:
+            QMessageBox.warning(
+                self,
+                "Invalid Settings",
+                "Please fix the following settings:\n" + "\n".join(errors),
+            )
+            return
         dais_config.save_config(updated)
         agent.reload_config()
         self.accept()
@@ -678,7 +690,7 @@ def main() -> None:
         )
         bridge.output_received.emit(f"🌐 LAN Web UI: {lan_server.lan_url}")
         window.compact_hint.setText(
-            f"Maximize to open chat, say 'Hey Sack', or visit {lan_server.lan_url} on LAN."
+            f"Resize taller or maximize to open chat, say 'Hey Sack', or visit {lan_server.lan_url} on LAN."
         )
 
     worker_thread = threading.Thread(
@@ -691,7 +703,7 @@ def main() -> None:
         kwargs={
             "on_status": bridge.status_changed.emit,
             "on_voice_command": bridge.voice_command_received.emit,
-            "on_output": lambda _msg: None,
+            "on_output": bridge.output_received.emit,
         },
         daemon=True,
     )

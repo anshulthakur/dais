@@ -195,6 +195,7 @@ WEB_UI_HTML = """<!DOCTYPE html>
           <option value="">System Default</option>
         </select>
       </label>
+      <label class="field">Web Listen IP (restart)<input id="cfg_web_host" type="text" placeholder="0.0.0.0" /></label>
       <label class="field">Web Port (restart)<input id="cfg_web_port" type="number" /></label>
       <label class="field">Web Auth Token<input id="cfg_web_token" type="password" placeholder="optional" /></label>
       <label class="field">Log Level
@@ -264,6 +265,7 @@ WEB_UI_HTML = """<!DOCTYPE html>
       document.getElementById("cfg_tts_rate").value = cfg.tts?.rate ?? 175;
       document.getElementById("cfg_tts_volume").value = cfg.tts?.volume ?? 1.0;
       document.getElementById("cfg_tts_voice").value = cfg.tts?.voice_id || "";
+      document.getElementById("cfg_web_host").value = cfg.web_server?.host || "0.0.0.0";
       document.getElementById("cfg_web_port").value = cfg.web_server?.port ?? 8765;
       document.getElementById("cfg_web_token").value = cfg.web_server?.auth_token || "";
       document.getElementById("cfg_log_level").value = (cfg.logging?.level || "INFO").toUpperCase();
@@ -305,6 +307,7 @@ WEB_UI_HTML = """<!DOCTYPE html>
           voice_id: document.getElementById("cfg_tts_voice").value
         },
         web_server: {
+          host: document.getElementById("cfg_web_host").value.trim() || "0.0.0.0",
           port: Number(document.getElementById("cfg_web_port").value) || 8765,
           auth_token: document.getElementById("cfg_web_token").value.trim()
         },
@@ -335,7 +338,11 @@ WEB_UI_HTML = """<!DOCTYPE html>
     async function poll() {
       try {
         const res = await fetch("/api/events?since=" + lastId, { headers: authHeaders() });
-        if (!res.ok) return;
+        if (!res.ok) {
+          statusTextEl.textContent = res.status === 401 ? "unauthorized" : "error (" + res.status + ")";
+          dotEl.className = "dot offline";
+          return;
+        }
         const data = await res.json();
         statusTextEl.textContent = data.status || "standby";
         dotEl.className = "dot " + (data.status || "standby");
@@ -345,7 +352,10 @@ WEB_UI_HTML = """<!DOCTYPE html>
             appendMsg(ev.text);
           }
         }
-      } catch (_) {}
+      } catch (_) {
+        statusTextEl.textContent = "disconnected";
+        dotEl.className = "dot offline";
+      }
     }
 
     formEl.addEventListener("submit", async (e) => {

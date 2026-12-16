@@ -372,6 +372,7 @@ def record_utterance(
 
     speech_started = False
     start_time = time.monotonic()
+    speech_start_time = start_time
     last_speech_time = start_time
 
     while not stop_event.is_set():
@@ -384,9 +385,13 @@ def record_utterance(
             pre_buffer.append(mono)
             if speech_prob >= start_threshold:
                 speech_started = True
+                speech_start_time = now
                 last_speech_time = now
                 recorded.extend(pre_buffer)
-            elif wait_for_speech_timeout and (now - start_time) >= wait_for_speech_timeout:
+            elif (
+                wait_for_speech_timeout is not None
+                and (now - start_time) >= wait_for_speech_timeout
+            ):
                 return None
         else:
             recorded.append(mono)
@@ -395,7 +400,7 @@ def record_utterance(
             elif (now - last_speech_time) >= silence_timeout:
                 break
 
-            if (now - start_time) >= max_seconds:
+            if (now - speech_start_time) >= max_seconds:
                 break
 
     if stop_event.is_set() or not recorded:
@@ -497,9 +502,12 @@ def play_youtube(query: str) -> str:
 
 def open_website(url: str) -> str:
     """Opens a specific website URL in Edge, reusing an existing matching tab if present."""
-    if not url.startswith("http"):
+    if "://" not in url:
         url = "https://" + url
-    domain = urllib.parse.urlparse(url).netloc.removeprefix("www.")
+    parsed_url = urllib.parse.urlparse(url)
+    if parsed_url.scheme not in ("http", "https"):
+        return f"Unsupported URL scheme '{parsed_url.scheme}'. Only http and https are allowed."
+    domain = parsed_url.netloc.removeprefix("www.")
     try:
         page = get_or_open_tab(domain)
         if page.url.rstrip("/") != url.rstrip("/"):
@@ -720,6 +728,17 @@ def _check_fetch_url_allowed(url: str) -> None:
             raise ValueError(f"Blocked fetch to internal address '{host}' ({addr}).")
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Validates HTTP redirect targets against the SSRF guard before following."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urllib.parse.urlparse(newurl)
+        if parsed.scheme not in ("http", "https"):
+            raise ValueError(f"Blocked redirect to unsupported scheme '{parsed.scheme}'.")
+        _check_fetch_url_allowed(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _http_get_text(url: str) -> str:
     _check_fetch_url_allowed(url)
     web_cfg = _config["web"]
@@ -728,7 +747,8 @@ def _http_get_text(url: str) -> str:
         url,
         headers={"User-Agent": web_cfg["user_agent"]},
     )
-    with urllib.request.urlopen(req, timeout=float(web_cfg["timeout"])) as resp:
+    opener = urllib.request.build_opener(_SafeRedirectHandler)
+    with opener.open(req, timeout=float(web_cfg["timeout"])) as resp:
         charset = resp.headers.get_content_charset() or "utf-8"
         chunks: list[bytes] = []
         received = 0
@@ -1125,6 +1145,7 @@ def voice_listener_worker(
 
     voice_cfg = _config["voice"]
     sample_rate = int(voice_cfg["sample_rate"])
+    min_utterance_samples = max(1, int(sample_rate * 0.25))
     silence_timeout = float(voice_cfg["silence_timeout"])
     follow_up_silence_timeout = float(voice_cfg["follow_up_silence_timeout"])
     follow_up_wait_timeout = float(voice_cfg["follow_up_wait_timeout"])
@@ -1135,13 +1156,17 @@ def voice_listener_worker(
         samplerate=sample_rate, channels=1, dtype="float32", blocksize=512
     ) as stream:
         while not stop_event.is_set():
-            # Skip listening while an action is actively executing or LLM is offline
-            if agent_busy.is_set() or not llm_online.is_set():
+            # Skip listening while an action is executing, TTS is playing, or LLM is offline
+            if agent_busy.is_set() or _tts_playback_active() or not llm_online.is_set():
                 time.sleep(0.1)
                 continue
 
             utterance = record_utterance(stream, silence_timeout=silence_timeout)
-            if utterance is None or len(utterance) < 4000 or agent_busy.is_set():
+            if (
+                utterance is None
+                or len(utterance) < min_utterance_samples
+                or agent_busy.is_set()
+            ):
                 continue
 
             transcript = transcribe_audio(utterance)
@@ -1150,13 +1175,6 @@ def voice_listener_worker(
 
             match = WAKE_PATTERN.match(transcript)
             if not match:
-                continue
-
-            if _tts_playback_active():
-                # Self-echo guard: DAIS's own voice bleeding through the mic
-                # can produce phantom wake-word matches; drop them instead of
-                # acting on DAIS's own speech.
-                logger.debug("Dropping wake-word match during active TTS playback.")
                 continue
 
             command = transcript[match.end():].strip()
@@ -1180,7 +1198,7 @@ def voice_listener_worker(
                 wait_for_speech_timeout=follow_up_wait_timeout,
             )
             notify_status("standby")
-            if follow_up is not None and len(follow_up) >= 4000:
+            if follow_up is not None and len(follow_up) >= min_utterance_samples:
                 command = transcribe_audio(follow_up)
                 if command:
                     emit(f"🗣️ [Voice] {command}")

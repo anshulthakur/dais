@@ -5,6 +5,7 @@ import threading
 import time
 import types
 import unittest
+import urllib.request
 from unittest.mock import MagicMock, patch
 
 
@@ -721,7 +722,7 @@ class TestCrossPlatformAgent(unittest.TestCase):
             "http://10.0.0.1/",
         ]
         with patch.object(agent, "_config", {**agent._config, "web": web_cfg}), patch(
-            "urllib.request.urlopen"
+            "urllib.request.OpenerDirector.open"
         ) as mock_urlopen:
             for url in blocked_urls:
                 with self.assertRaises(ValueError) as ctx:
@@ -736,7 +737,7 @@ class TestCrossPlatformAgent(unittest.TestCase):
         fake_resp.headers.get_content_charset.return_value = "utf-8"
         fake_resp.read.side_effect = [b"<html><body>LAN page</body></html>", b""]
         with patch.object(agent, "_config", {**agent._config, "web": web_cfg}), patch(
-            "urllib.request.urlopen"
+            "urllib.request.OpenerDirector.open"
         ) as mock_urlopen:
             mock_urlopen.return_value.__enter__.return_value = fake_resp
             text = agent._http_get_text("http://192.168.1.10/admin")
@@ -751,7 +752,7 @@ class TestCrossPlatformAgent(unittest.TestCase):
         fake_resp.headers.get_content_charset.return_value = "utf-8"
         fake_resp.read.side_effect = chunks
         with patch.object(agent, "_config", {**agent._config, "web": web_cfg}), patch(
-            "urllib.request.urlopen"
+            "urllib.request.OpenerDirector.open"
         ) as mock_urlopen, patch(
             "socket.getaddrinfo",
             return_value=[(2, 1, 6, "", ("93.184.216.34", 0))],
@@ -762,6 +763,50 @@ class TestCrossPlatformAgent(unittest.TestCase):
         self.assertEqual(text, "A" * 64 + "B" * 36)
         # Reading must stop as soon as the cap is reached.
         self.assertEqual(fake_resp.read.call_count, 2)
+
+    def test_safe_redirect_handler_blocks_internal_redirect(self) -> None:
+        agent = _load_agent_for_platform("linux")
+        handler = agent._SafeRedirectHandler()
+        req = urllib.request.Request("https://example.com/")
+        with self.assertRaises(ValueError):
+            handler.redirect_request(
+                req, None, 302, "Found", {}, "http://127.0.0.1:8765/api/config"
+            )
+        with self.assertRaises(ValueError):
+            handler.redirect_request(req, None, 302, "Found", {}, "file:///etc/passwd")
+
+    def test_open_website_rejects_non_http_scheme(self) -> None:
+        agent = _load_agent_for_platform("linux")
+        res = agent.open_website("httpx://example.com")
+        self.assertIn("Unsupported URL scheme", res)
+
+    def test_record_utterance_vad_hysteresis_and_zero_timeout(self) -> None:
+        agent = _load_agent_for_platform("linux")
+        agent.stop_event.clear()
+
+        chunk = MagicMock()
+        chunk.flatten.return_value = "chunk"
+        fake_stream = MagicMock()
+        fake_stream.read.return_value = (chunk, False)
+
+        # wait_for_speech_timeout=0 returns None immediately when no speech onset
+        with patch.object(agent, "_get_vad_model", return_value=MagicMock()), patch.object(
+            agent, "get_speech_prob", return_value=0.1
+        ), patch.object(agent.time, "monotonic", side_effect=[0.0, 0.1]):
+            res = agent.record_utterance(fake_stream, wait_for_speech_timeout=0)
+        self.assertIsNone(res)
+
+        # Speech onset -> hysteresis hold -> silence timeout ends recording
+        probs = iter([0.1, 0.8, 0.4, 0.1, 0.1])
+        times = iter([0.0, 0.1, 0.2, 0.3, 0.4, 2.0])
+        with patch.object(agent, "_get_vad_model", return_value=MagicMock()), patch.object(
+            agent, "get_speech_prob", side_effect=lambda *_a: next(probs)
+        ), patch.object(agent.time, "monotonic", side_effect=lambda: next(times)), patch.object(
+            agent.np, "concatenate", create=True, side_effect=lambda parts: list(parts)
+        ):
+            recorded = agent.record_utterance(fake_stream, silence_timeout=1.0)
+        # 2 pre-buffer chunks (pre-roll + onset) + 3 chunks during speech/silence
+        self.assertEqual(len(recorded), 5)
 
     def test_run_command_loop_stays_offline_when_unreachable(self) -> None:
         agent = _load_agent_for_platform("linux")
